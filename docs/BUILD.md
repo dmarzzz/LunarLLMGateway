@@ -77,6 +77,8 @@ Logs of every attempt are in `run/logs/acceptance-*.log`.
 
 A second green run, on a warm cargo and forge cache, followed a 6 s warm `build-zkapi.sh` and took 35 min 34 s in all (`PASS: 34 scenarios.`, `passed: true`, `source_dirty: false`). Its evidence is in `run/acceptance/2026-12-17T18-43-30.924Z-c2a230cd/`.
 
+A third green run, after a 7 s warm `build-zkapi.sh` (cargo 1 s, walletd 0 s, clientd 0 s), passed with `PASS: 34 scenarios.`, `passed: true`, `source_dirty: false` and `elapsed_wall_seconds` 1860. Its evidence is in `run/acceptance/2026-12-17T20-48-52.742Z-876c94d4/`. One caution: do not watch the harness with `pgrep -f v2-acceptance.mjs` in a loop launched through `scripts/ob`, because the loop's own command line matches and it never ends. Poll the harness pid with `kill -0` instead.
+
 ## Workarounds
 
 - **Box-only `.git` in third_party/zkapi.** `scripts/ob` syncs with `--exclude .git` (on the Mac the submodule's `.git` is only a gitfile), so the box copy had no repository. The acceptance harness asserts that `git rev-parse HEAD` and `git status --porcelain` exit 0 (v2-acceptance.mjs ~3723-3738). `build-zkapi.sh` therefore creates a `.git` on the box: a shallow fetch of the public fork at `$ZKAPI_SHA`, then a mixed reset, which leaves the synced files untouched. Because the rsync excludes `.git`, its `--delete` keeps this directory across later syncs. The Mac submodule is never touched. As a result `source_dirty` is false whenever the Mac tree matches the pinned commit. Run `build-zkapi.sh` before the acceptance suite on a fresh box.
