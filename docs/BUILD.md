@@ -75,6 +75,8 @@ OB_NOSYNC=1 scripts/ob 'mkdir -p run/acceptance && cp -r third_party/zkapi/.zkap
 
 Logs of every attempt are in `run/logs/acceptance-*.log`.
 
+A second green run, on a warm cargo and forge cache, followed a 6 s warm `build-zkapi.sh` and took 35 min 34 s in all (`PASS: 34 scenarios.`, `passed: true`, `source_dirty: false`). Its evidence is in `run/acceptance/2026-12-17T18-43-30.924Z-c2a230cd/`.
+
 ## Workarounds
 
 - **Box-only `.git` in third_party/zkapi.** `scripts/ob` syncs with `--exclude .git` (on the Mac the submodule's `.git` is only a gitfile), so the box copy had no repository. The acceptance harness asserts that `git rev-parse HEAD` and `git status --porcelain` exit 0 (v2-acceptance.mjs ~3723-3738). `build-zkapi.sh` therefore creates a `.git` on the box: a shallow fetch of the public fork at `$ZKAPI_SHA`, then a mixed reset, which leaves the synced files untouched. Because the rsync excludes `.git`, its `--delete` keeps this directory across later syncs. The Mac submodule is never touched. As a result `source_dirty` is false whenever the Mac tree matches the pinned commit. Run `build-zkapi.sh` before the acceptance suite on a fresh box.
