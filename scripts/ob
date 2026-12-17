@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# ob: run a command inside this repo on orbital-one (the stand-in TEE host).
+# Syncs the working tree first (no .git, no build state), then runs
+#   bash -lc "cd ~/LunarLLMGateway && <command>"
+# with Go, Rust, Node 24, Foundry and bun on PATH. Exit code is the remote one.
+#   scripts/ob 'go test ./...'
+#   OB_NOSYNC=1 scripts/ob 'tail -n 50 run/logs/keyd.log'
+set -euo pipefail
+here="$(cd "$(dirname "$0")/.." && pwd)"
+host="${OB_HOST:-orbital-one}"
+dest="${OB_DEST:-LunarLLMGateway}"
+if [ -z "${OB_NOSYNC:-}" ]; then
+  rsync -a --delete \
+    --exclude .git --exclude 'build/node_modules' --exclude 'build/smithers.db*' \
+    --exclude 'run/' --exclude 'third_party/zkapi/target' --exclude 'third_party/zkapi/node_modules' \
+    "$here/" "$host:$dest/"
+fi
+cmd="$*"
+exec ssh -o ServerAliveInterval=30 "$host" "export PATH=\$HOME/.local/opt/node24/bin:\$HOME/.foundry/bin:\$HOME/.cargo/bin:/usr/local/go/bin:\$HOME/.bun/bin:\$HOME/go/bin:\$PATH; cd ~/$dest && bash -lc $(printf '%q' "$cmd")"
