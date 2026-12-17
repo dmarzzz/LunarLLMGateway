@@ -1,0 +1,288 @@
+// Package attest produces and verifies the gateway's attestation evidence.
+//
+// The evidence binds three values into the TEE quote's report_data:
+//
+//	report_data = sha256(JCS{manifest_sha256, tls_spki_sha256 | onion_pubkey_sha256, nonce})
+//
+// where JCS is the RFC 8785 canonical JSON of an object whose members are all
+// strings. A verifier that recomputes report_data from its own copy of the
+// manifest, the endpoint key it actually observed and the nonce it just sent
+// learns that the quoted machine serves that manifest behind that key, now.
+package attest
+
+import (
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/hex"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"os"
+	"sort"
+	"strings"
+)
+
+// Nonce length bounds, in bytes (the nonce travels as lowercase hex).
+const (
+	MinNonceBytes = 16
+	MaxNonceBytes = 64
+)
+
+// Binding is the set of values hashed into report_data.
+// Exactly one of TLSSPKISHA256 and OnionPubkeySHA256 is set.
+type Binding struct {
+	ManifestSHA256    string `json:"manifest_sha256"`
+	TLSSPKISHA256     string `json:"tls_spki_sha256,omitempty"`
+	OnionPubkeySHA256 string `json:"onion_pubkey_sha256,omitempty"`
+	Nonce             string `json:"nonce"`
+}
+
+// Validate checks that the binding is complete and canonical: lowercase hex
+// everywhere, 32-byte digests, a nonce within bounds and exactly one endpoint
+// key.
+func (b Binding) Validate() error {
+	if err := checkDigest("manifest_sha256", b.ManifestSHA256); err != nil {
+		return err
+	}
+	switch {
+	case b.TLSSPKISHA256 != "" && b.OnionPubkeySHA256 != "":
+		return errors.New("binding: both tls_spki_sha256 and onion_pubkey_sha256 are set; exactly one is allowed")
+	case b.TLSSPKISHA256 == "" && b.OnionPubkeySHA256 == "":
+		return errors.New("binding: neither tls_spki_sha256 nor onion_pubkey_sha256 is set; exactly one is required")
+	case b.TLSSPKISHA256 != "":
+		if err := checkDigest("tls_spki_sha256", b.TLSSPKISHA256); err != nil {
+			return err
+		}
+	default:
+		if err := checkDigest("onion_pubkey_sha256", b.OnionPubkeySHA256); err != nil {
+			return err
+		}
+	}
+	if err := ValidateNonce(b.Nonce); err != nil {
+		return fmt.Errorf("binding: %w", err)
+	}
+	return nil
+}
+
+// CanonicalJSON returns the RFC 8785 (JCS) serialisation of the binding:
+// members sorted by key, no insignificant whitespace, empty endpoint keys
+// omitted. Every member is a string, so JCS reduces to key sorting plus the
+// JCS string escaping rules.
+func (b Binding) CanonicalJSON() []byte {
+	m := map[string]string{
+		"manifest_sha256": b.ManifestSHA256,
+		"nonce":           b.Nonce,
+	}
+	if b.TLSSPKISHA256 != "" {
+		m["tls_spki_sha256"] = b.TLSSPKISHA256
+	}
+	if b.OnionPubkeySHA256 != "" {
+		m["onion_pubkey_sha256"] = b.OnionPubkeySHA256
+	}
+	return canonicalStringObject(m)
+}
+
+// ReportData is sha256 of the binding's canonical JSON.
+func ReportData(b Binding) [32]byte {
+	return sha256.Sum256(b.CanonicalJSON())
+}
+
+// Pad64 zero-pads a 32-byte report_data to the 64-byte TDX report_data field.
+func Pad64(rd [32]byte) [64]byte {
+	var out [64]byte
+	copy(out[:], rd[:])
+	return out
+}
+
+// canonicalStringObject serialises a string-to-string map per RFC 8785.
+// JCS sorts keys by their UTF-16 code units; for the ASCII keys used here
+// that equals byte order, and we sort UTF-16 units to stay exact anyway.
+func canonicalStringObject(m map[string]string) []byte {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool { return utf16Less(keys[i], keys[j]) })
+	var sb strings.Builder
+	sb.WriteByte('{')
+	for i, k := range keys {
+		if i > 0 {
+			sb.WriteByte(',')
+		}
+		writeJCSString(&sb, k)
+		sb.WriteByte(':')
+		writeJCSString(&sb, m[k])
+	}
+	sb.WriteByte('}')
+	return []byte(sb.String())
+}
+
+func utf16Less(a, b string) bool {
+	ua, ub := toUTF16(a), toUTF16(b)
+	for i := 0; i < len(ua) && i < len(ub); i++ {
+		if ua[i] != ub[i] {
+			return ua[i] < ub[i]
+		}
+	}
+	return len(ua) < len(ub)
+}
+
+func toUTF16(s string) []uint16 {
+	out := make([]uint16, 0, len(s))
+	for _, r := range s {
+		if r >= 0x10000 {
+			r -= 0x10000
+			out = append(out, uint16(0xD800+(r>>10)), uint16(0xDC00+(r&0x3FF)))
+			continue
+		}
+		out = append(out, uint16(r))
+	}
+	return out
+}
+
+// writeJCSString writes s as a JSON string per RFC 8785 §3.2.2.2: only '"',
+// '\\' and control characters are escaped; no HTML escaping, no escaping of
+// non-ASCII.
+func writeJCSString(sb *strings.Builder, s string) {
+	const hexdigits = "0123456789abcdef"
+	sb.WriteByte('"')
+	for _, r := range s {
+		switch r {
+		case '"':
+			sb.WriteString(`\"`)
+		case '\\':
+			sb.WriteString(`\\`)
+		case '\b':
+			sb.WriteString(`\b`)
+		case '\f':
+			sb.WriteString(`\f`)
+		case '\n':
+			sb.WriteString(`\n`)
+		case '\r':
+			sb.WriteString(`\r`)
+		case '\t':
+			sb.WriteString(`\t`)
+		default:
+			if r < 0x20 {
+				sb.WriteString(`\u00`)
+				sb.WriteByte(hexdigits[r>>4])
+				sb.WriteByte(hexdigits[r&0xF])
+				continue
+			}
+			sb.WriteRune(r)
+		}
+	}
+	sb.WriteByte('"')
+}
+
+// ValidateNonce accepts only lowercase hex encoding 16 to 64 bytes.
+func ValidateNonce(nonce string) error {
+	if nonce == "" {
+		return errors.New("nonce: empty")
+	}
+	if !isLowerHex(nonce) {
+		return errors.New("nonce: must be lowercase hex")
+	}
+	if len(nonce)%2 != 0 {
+		return errors.New("nonce: odd number of hex digits")
+	}
+	n := len(nonce) / 2
+	if n < MinNonceBytes || n > MaxNonceBytes {
+		return fmt.Errorf("nonce: %d bytes, want %d to %d", n, MinNonceBytes, MaxNonceBytes)
+	}
+	return nil
+}
+
+func checkDigest(name, v string) error {
+	if v == "" {
+		return fmt.Errorf("binding: %s is empty", name)
+	}
+	if !isLowerHex(v) {
+		return fmt.Errorf("binding: %s must be lowercase hex", name)
+	}
+	if len(v) != 64 {
+		return fmt.Errorf("binding: %s must be 32 bytes (64 hex digits), got %d digits", name, len(v))
+	}
+	return nil
+}
+
+func isLowerHex(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// HashFile returns the lowercase hex sha256 of a file's raw bytes.
+func HashFile(path string) (string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+// SPKISHA256 is the lowercase hex sha256 of a certificate's DER
+// SubjectPublicKeyInfo (the same value HPKP-style pins use).
+func SPKISHA256(cert *x509.Certificate) string {
+	sum := sha256.Sum256(cert.RawSubjectPublicKeyInfo)
+	return hex.EncodeToString(sum[:])
+}
+
+// SPKIFromPEMFile reads the first CERTIFICATE block of a PEM file and returns
+// its SPKI sha256.
+func SPKIFromPEMFile(path string) (string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	for {
+		var blk *pem.Block
+		blk, data = pem.Decode(data)
+		if blk == nil {
+			return "", fmt.Errorf("%s: no CERTIFICATE block", path)
+		}
+		if blk.Type != "CERTIFICATE" {
+			continue
+		}
+		cert, err := x509.ParseCertificate(blk.Bytes)
+		if err != nil {
+			return "", fmt.Errorf("%s: %w", path, err)
+		}
+		return SPKISHA256(cert), nil
+	}
+}
+
+// OnionPubkeySHA256 is the lowercase hex sha256 of a raw 32-byte ed25519
+// onion service public key.
+func OnionPubkeySHA256(pub []byte) (string, error) {
+	if len(pub) != 32 {
+		return "", fmt.Errorf("onion pubkey: %d bytes, want 32", len(pub))
+	}
+	sum := sha256.Sum256(pub)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+// torPubkeyHeader prefixes Tor's hs_ed25519_public_key file (32-byte header).
+const torPubkeyHeader = "== ed25519v1-public: type0 =="
+
+// ReadOnionPubkeyFile reads an onion service public key: either 32 raw bytes
+// or Tor's hs_ed25519_public_key file (32-byte header, then the key).
+func ReadOnionPubkeyFile(path string) ([]byte, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	switch {
+	case len(data) == 32:
+		return data, nil
+	case len(data) == 64 && strings.HasPrefix(string(data), torPubkeyHeader):
+		return data[32:], nil
+	default:
+		return nil, fmt.Errorf("%s: want 32 raw bytes or a 64-byte Tor hs_ed25519_public_key file, got %d bytes", path, len(data))
+	}
+}
