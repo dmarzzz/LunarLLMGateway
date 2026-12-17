@@ -1,0 +1,39 @@
+# LunarLLMGateway design
+
+LunarLLMGateway is a self-hosted, zkAPI-paid LLM endpoint meant to run inside a TEE (Phala dstack). People use it through lunarproxy: their requests reach our models over Tor, and they pay from a private ETH balance that the operator cannot link to their requests.
+
+Example: a user runs stock lunarproxy with our `zkapi-clientd` build and `ZKAPI_DEPLOYMENT_MANIFEST=lunar.json`. Each chat request then works like this:
+1. Their wallet proves a payment to our vault.
+2. Our zkAPI server issues a short-lived key with a spending cap from `keyd`.
+3. The request goes to `keyd`, which forwards it to the model and charges the key.
+4. The charge settles on chain.
+
+## Components (all inside the box)
+
+| piece | what | where |
+|---|---|---|
+| chain | anvil for the prototype, Sepolia next | `scripts/chain-up.sh` |
+| vault + contracts | zkAPI `Deploy.s.sol` with the `dev` proving setup | `third_party/zkapi` (fork dmarzzz/zkapi, branch `lunar`) |
+| operator services | `zkapi serverd`, `indexer`, `challenger` + `signer`, static gateway (`/config.json`, `/proofs/*`) | built from the fork, run natively |
+| keyd | OpenRouter-compatible key management (`/v1/keys` create/get/patch/delete/list) plus `/v1/chat/completions` and `/v1/models`, which forward to the model upstream with per-key limit, expiry and USD usage. It also serves the model policy clientd reads (`/chat/model-tickets`, `/chat/pinned-models`) | `cmd/keyd` (Go) |
+| models | an OpenAI-compatible upstream: Ollama on the orbital-one GPU for the prototype (127.0.0.1:11434), vLLM on Phala | config |
+| attest | `/attestation?nonce=`: a mock quote now, dstack `/var/run/dstack.sock` on Phala. `report_data` = sha256(TLS SPKI or onion key, manifest hash, nonce) | `cmd/attest` (Go) |
+| client | stock lunarproxy (github.com/vbuterin/lunarproxy main) plus our clientd build; the custom network comes from the manifest | users' machines |
+
+## Decisions
+
+- **Verifier: option B** (docs/VERIFIER_SPEC.md §4). The manifest's `privacy_mode.ephemeral_key_source` decides whether OA keys are required. For our network clientd stops forcing `--require-oa-org-key-source`, and serverd uses direct key mode (`--openrouter-api-base`, `--openrouter-management-key`) against `keyd`. OA's own networks keep the requirement unchanged.
+- **Custom network**: our clientd honours `ZKAPI_DEPLOYMENT_MANIFEST=/path.json` (or `--deployment-manifest`). The manifest also sets the inference base URL. lunarproxy stays unmodified and passes the variable to its children through `--env-file`.
+- **No hosted rewriter**: the model runs in the same attested box as the zkAPI server, so the TEE is the privacy boundary. Users may still run a local rewriter.
+- **Pretend TEE first**: on orbital-one everything runs as user processes (no docker access, no sudo there). The same services get Dockerfiles and a compose with digest-pinned images for Phala. The attest service has a `mock` backend and a `dstack` backend.
+- **TLS**: the client requires HTTPS endpoints. The prototype uses a local CA (`scripts/local-ca.sh`) trusted by the client process only. On Phala, TLS terminates inside the CVM (`-<port>s` passthrough or dstack-ingress), never in Phala's gateway.
+- **Trust users accept** (written into README): Intel TDX + Phala KMS, our published compose, and the `dev` proving setup, which may have an undestroyed trapdoor. Test money only until a ceremony setup exists.
+
+## Conventions
+
+- Go module `github.com/dmarzzz/LunarLLMGateway`, standard library first, gofmt, `go vet` clean, tests next to code.
+- Every build and test runs on orbital-one via `scripts/ob '<cmd>'` (it syncs the tree, then runs it there). Nothing heavy runs on the Mac.
+- Runtime state on the box lives under `~/LunarLLMGateway/run/` (never synced, never committed). Ports: pick from 18700-18799.
+- Changes to `third_party/zkapi` stay small and on branch `lunar`. Each one keeps OA networks' behaviour identical and comes with a test.
+- Never delete pre-existing data or processes on orbital-one outside `run/`. Do not touch the existing `lunarproxy-*` user services, the Ollama on :11434 (only use it), or anything owned by other users.
+- Commits: author `dmarzzz <22778355+dmarzzz@users.noreply.github.com>`, `area: description` subject, no AI trailer. Never push.

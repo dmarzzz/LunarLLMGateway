@@ -1,0 +1,7 @@
+.claude/
+run/
+build/node_modules/
+build/smithers.db*
+build/.smithers/
+/bin/
+*.test
