@@ -1,0 +1,36 @@
+# syntax=docker/dockerfile:1
+# Dockerfile.zkapi: the zkAPI operator binaries (zkapi, zkapi-indexerd,
+# zkapi-challenged) of our fork, built as scripts/build-zkapi.sh builds them,
+# with the single-party development proof setup. Anyone holding that setup's
+# trapdoor can forge proofs: test money only. The build context is the
+# repository root, with the submodule checked out:
+#   docker buildx build --platform linux/amd64 -f deploy/docker/Dockerfile.zkapi -t lunar-zkapi .
+# The fork's own docker/Dockerfile is not used because its launcher has no
+# direct key mode (--openrouter-api-base).
+
+# The version third_party/zkapi/rust-toolchain.toml pins.
+FROM rust:1.99.0-bookworm@sha256:114c7a4425406451c2866b6aafe69fe29b1b298832db1277d411ac73c82d04d6 AS build
+WORKDIR /app
+COPY third_party/zkapi/Cargo.toml third_party/zkapi/Cargo.lock ./
+COPY third_party/zkapi/crates ./crates
+COPY third_party/zkapi/protocol ./protocol
+RUN cargo build --locked --release --features=zkapi-proof/dev-setup \
+      -p zkapi-cli -p zkapi-indexerd -p zkapi-serverd --bins
+
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+# Debian drops superseded versions from its mirrors, so a pinned package
+# version stops building; the published image is pinned by digest instead.
+# hadolint ignore=DL3008
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --no-create-home --uid 10001 lunar \
+    && install -d -o 10001 -g 10001 -m 0700 /data
+COPY --from=build /app/target/release/zkapi /app/target/release/zkapi-indexerd \
+     /app/target/release/zkapi-challenged /usr/local/bin/
+COPY third_party/zkapi/protocol/setup/v2-concession-dev /srv/zkapi/setup
+COPY --chmod=0755 deploy/docker/zkapi-run.sh /usr/local/bin/zkapi-run
+ENV ZKAPI_PROOF_SETUP_DIR=/srv/zkapi/setup
+USER 10001:10001
+VOLUME ["/data"]
+ENTRYPOINT ["zkapi-run"]

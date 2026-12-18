@@ -1,0 +1,9 @@
+# Everything but what Dockerfile.go copies (run/ holds secrets).
+*
+!go.mod
+!cmd
+!internal
+!third_party/zkapi/protocol/setup/v2-concession-dev/request.pk
+!third_party/zkapi/protocol/setup/v2-concession-dev/withdrawal.pk
+!third_party/zkapi/protocol/setup/v2-concession-dev/manifest.json
+**/*_test.go

@@ -1,0 +1,464 @@
+# LunarLLMGateway in one Phala CVM: the operator stack of scripts/stack-up.sh
+# plus the onion of scripts/onion-up.sh, as containers. docs/PHALA.md is the
+# runbook and has the table of which local process became which service.
+#
+# deploy/phala/compose.yml is the template; deploy run/phala/compose.yml, which
+# deploy/phala/render.sh writes from it and the image digests of a release. The
+# deployed text is hashed into the CVM's quote (compose hash, RTMR3), so what
+# users verify is this file: images by digest, settings in plain text here.
+#
+# ${NAME} is an encrypted environment variable (deploy/phala/env.example),
+# decrypted inside the CVM only. Because values are not measured, only secrets
+# and deployment facts come in that way, never an image or a policy setting.
+# $$ is a literal dollar sign. A single $ inside a command is replaced by
+# docker compose, silently and usually with nothing.
+#
+# Start order: init -> indexer -> db-init -> signer -> challenger -> keyd ->
+# serverd -> attest -> edge -> onion. Only the one-shots block the boot;
+# everything else retries, so an RPC outage during a reboot cannot keep the
+# challenger down.
+
+x-service: &service
+  restart: unless-stopped
+  read_only: true
+  cap_drop: ["ALL"]
+  security_opt: ["no-new-privileges:true"]
+  tmpfs: ["/tmp:rw,nosuid,nodev,noexec,size=64m,mode=1777"]
+  networks: [backend]
+  # Bounded: logs share the CVM's disk with the model and the server database.
+  logging:
+    driver: json-file
+    options:
+      max-size: 10m
+      max-file: "3"
+
+# As deploy/local/stack.env: 300 + 5 + 14400 = 14705, the manifest's
+# settlement_window_seconds. serverd refuses to start when they disagree.
+x-lease: &lease
+  LEASE_TTL: "300"
+  SETTLEMENT_GRACE: "5"
+  SETTLEMENT_DEADLINE: "14400"
+
+x-fees: &fees
+  ZKAPI_CHALLENGE_MAX_FEE_PER_GAS_WEI: "50000000000"
+  ZKAPI_CHALLENGE_PRIORITY_FEE_PER_GAS_WEI: "1000000000"
+
+services:
+  # One-shot: TLS and onion keys made inside the CVM, the public manifest with
+  # this CVM's URLs, keyd's config. Runs on every boot, changes nothing twice.
+  init:
+    <<: *service
+    image: ghcr.io/dmarzzz/lunar-sidecar@sha256:__SIDECAR_DIGEST__
+    command: ["init"]
+    restart: "no"
+    environment:
+      # tls: https://<app-id>-<port>s.<gateway>, TLS passthrough (the s).
+      # onion: the three onion services. Wallets pin the manifest's bytes, so
+      # choose before the first deposit.
+      LUNAR_ENDPOINTS: tls
+      # Set by Phala's default pre-launch script.
+      DSTACK_APP_ID: ${DSTACK_APP_ID}
+      DSTACK_GATEWAY_DOMAIN: ${DSTACK_GATEWAY_DOMAIN}
+      LUNAR_MANIFEST_B64: ${LUNAR_MANIFEST_B64}
+      LUNAR_TRUSTED_B64: ${LUNAR_TRUSTED_B64}
+      # deploy/local/keyd.json, with vLLM as the upstream.
+      KEYD_CONFIG: |
+        {
+          "listen": "0.0.0.0:18722",
+          "state_dir": "/data",
+          "upstream_base": "http://vllm:8000/v1",
+          "default_max_tokens": 1024,
+          "prices": {
+            "qwen2.5:7b": {"input_usd_per_mtok": 0.05, "output_usd_per_mtok": 0.1}
+          },
+          "tiers": {"qwen2.5:7b": 1},
+          "models_public": true
+        }
+    volumes:
+      - config:/config
+      - pki:/pki
+      - tls:/tls
+      - onion:/onion
+
+  # The chain, in anvil's place: a relay from the edge's rpc origin to a public
+  # Sepolia RPC. Wallets use it, and anyone can, so it is rate limited and has
+  # its own URL: the operator's RPC (ZKAPI_RPC_URL) must never run out because
+  # of it. anvil itself is not here: its admin calls would be public.
+  rpc:
+    <<: *service
+    image: nginxinc/nginx-unprivileged:1.28-alpine@sha256:7377697a821c131a924a7105fafbe7414db4e9fcc77a6f08f776f33f141ec3f8
+    environment:
+      PUBLIC_RPC_URL: ${PUBLIC_RPC_URL}
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        cat > /tmp/nginx.conf <<EOF
+        pid /tmp/nginx.pid;
+        error_log /dev/stderr crit;
+        events { worker_connections 512; }
+        http {
+          access_log off;
+          client_body_temp_path /tmp/body;
+          proxy_temp_path /tmp/proxy;
+          fastcgi_temp_path /tmp/fastcgi;
+          uwsgi_temp_path /tmp/uwsgi;
+          scgi_temp_path /tmp/scgi;
+          resolver 127.0.0.11 valid=60s ipv6=off;
+          limit_req_zone \$$server_name zone=all:1m rate=50r/s;
+          server {
+            listen 8545;
+            server_name rpc;
+            client_max_body_size 256k;
+            location = /healthz { return 204; }
+            location = / {
+              limit_req zone=all burst=100 nodelay;
+              set \$$upstream "$${PUBLIC_RPC_URL}";
+              proxy_pass \$$upstream;
+              proxy_http_version 1.1;
+              proxy_set_header Host \$$proxy_host;
+              proxy_set_header Connection "";
+              proxy_ssl_server_name on;
+              proxy_ssl_verify on;
+              proxy_ssl_verify_depth 4;
+              proxy_ssl_trusted_certificate /etc/ssl/certs/ca-certificates.crt;
+            }
+          }
+        }
+        EOF
+        exec nginx -e /dev/stderr -c /tmp/nginx.conf -g 'daemon off;'
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8545/healthz"]
+      interval: 30s
+      timeout: 6s
+      retries: 3
+
+  indexer:
+    <<: *service
+    image: ghcr.io/dmarzzz/lunar-zkapi@sha256:__ZKAPI_DIGEST__
+    command: ["indexer"]
+    environment:
+      <<: *lease
+      RUST_LOG: info
+      ZKAPI_RPC_URL: ${ZKAPI_RPC_URL}
+      INDEXER_CONFIRMATIONS: "12"
+      INDEXER_MAX_HEAD_AGE: "180"
+    volumes:
+      - config:/config:ro
+      - data:/data
+    depends_on:
+      init:
+        condition: service_completed_successfully
+    healthcheck:
+      # 200 only once the replay from the deploy block verified against the vault.
+      test: ["CMD", "curl", "-fsS", "-m", "5", "-o", "/dev/null", "http://127.0.0.1:18721/health"]
+      interval: 30s
+      timeout: 6s
+      retries: 6
+      start_period: 900s
+
+  # One-shot: creates server.db bound to this deployment, or checks that the
+  # existing one is. It refuses a database of another vault; nothing is wiped.
+  db-init:
+    <<: *service
+    image: ghcr.io/dmarzzz/lunar-zkapi@sha256:__ZKAPI_DIGEST__
+    command: ["db-init"]
+    restart: "no"
+    environment: *lease
+    volumes:
+      - config:/config:ro
+      - data:/data
+    depends_on:
+      init:
+        condition: service_completed_successfully
+
+  # The only container with the challenge key. It signs vault challenge calls
+  # only and is reachable by the challenger only.
+  signer:
+    <<: *service
+    image: ghcr.io/dmarzzz/lunar-signer@sha256:__SIGNER_DIGEST__
+    networks: [signing]
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        . /config/stack.env
+        export ZKAPI_CHALLENGE_CHAIN_ID="$$CHAIN_ID" ZKAPI_CHALLENGE_VAULT="$$VAULT"
+        exec node server.mjs
+    environment:
+      <<: *fees
+      ZKAPI_CHALLENGE_MAX_PRIORITY_FEE_PER_GAS_WEI: "10000000000"
+      ZKAPI_CHALLENGE_LISTEN_HOST: 0.0.0.0
+      ZKAPI_CHALLENGE_PORT: "18724"
+      ZKAPI_CHALLENGE_RPC_URL: ${ZKAPI_RPC_URL}
+      ZKAPI_CHALLENGE_PRIVATE_KEY: ${ZKAPI_CHALLENGE_PRIVATE_KEY}
+    volumes:
+      - config:/config:ro
+    depends_on:
+      init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "node", "--input-type=module", "-e", "const r = await fetch('http://127.0.0.1:18724/health', {signal: AbortSignal.timeout(5000)}); if (!r.ok) process.exit(1);"]
+      interval: 30s
+      timeout: 6s
+      retries: 3
+      start_period: 30s
+
+  # Must be healthy before the first deposit (docs/PHALA.md, "Check").
+  challenger:
+    <<: *service
+    image: ghcr.io/dmarzzz/lunar-zkapi@sha256:__ZKAPI_DIGEST__
+    command: ["challenger"]
+    networks: [backend, signing]
+    environment:
+      <<: [*lease, *fees]
+      RUST_LOG: info
+      ZKAPI_CHALLENGE_SENDER: ${ZKAPI_CHALLENGE_SENDER}
+      ZKAPI_CHALLENGE_MAX_PRIORITY_FEE_PER_GAS_WEI: "2000000000"
+      CHALLENGER_CONFIRMATIONS: "2"
+    volumes:
+      - config:/config:ro
+      - data:/data
+    depends_on:
+      db-init:
+        condition: service_completed_successfully
+      indexer:
+        condition: service_started
+      signer:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "-m", "5", "-o", "/dev/null", "http://127.0.0.1:18725/livez"]
+      interval: 30s
+      timeout: 6s
+      retries: 3
+      start_period: 60s
+
+  # >>> gpu (render.sh --cpu drops this block)
+  # The model, in Ollama's place and under Ollama's name for it, so keyd's
+  # prices and the clients' model ids stay the same. Weights are pinned by
+  # commit. Prefix caching is off: it is shared between users, and its timing
+  # tells one user what another one sent.
+  vllm:
+    <<: *service
+    image: vllm/vllm-openai:v0.35.0@sha256:626d4b152473e627bf5e90e91e4e37a654e9e3701c27926e89acec55a6cc3c56
+    # The image's own unprivileged user; its caches live in /home/vllm.
+    user: "2000:0"
+    tmpfs: ["/tmp:rw,nosuid,nodev,size=8g,mode=1777"]
+    networks: [models]
+    shm_size: 8g
+    command:
+      - Qwen/Qwen2.5-7B-Instruct
+      - --revision=a09a35458c702b33eeacc393d103063234e8bc28
+      - --tokenizer-revision=a09a35458c702b33eeacc393d103063234e8bc28
+      - --served-model-name=qwen2.5:7b
+      - --host=0.0.0.0
+      - --port=8000
+      - --max-model-len=32768
+      - --gpu-memory-utilization=0.90
+      - --no-enable-prefix-caching
+      - --no-enable-log-requests
+      - --disable-uvicorn-access-log
+    environment:
+      HOME: /home/vllm
+      VLLM_NO_USAGE_STATS: "1"
+      DO_NOT_TRACK: "1"
+      HF_HUB_DISABLE_TELEMETRY: "1"
+    volumes:
+      - models:/home/vllm
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      # The first boot downloads 15 GB of weights.
+      start_period: 1800s
+  # <<< gpu
+
+  keyd:
+    <<: *service
+    image: ghcr.io/dmarzzz/lunar-keyd@sha256:__KEYD_DIGEST__
+    command: ["--config", "/config/keyd.json"]
+    networks: [backend, models]
+    environment:
+      KEYD_MANAGEMENT_KEY: ${KEYD_MANAGEMENT_KEY}
+    volumes:
+      - config:/config:ro
+      - keyd:/data
+    depends_on:
+      init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:18722/healthz"]
+      interval: 30s
+      timeout: 6s
+      retries: 3
+
+  # serverd's way to keyd's public origin: a CONNECT proxy that takes exactly
+  # that name and leads to the edge, without leaving the CVM.
+  shim:
+    <<: *service
+    image: ghcr.io/dmarzzz/lunar-sidecar@sha256:__SIDECAR_DIGEST__
+    command: ["shim"]
+    volumes:
+      - config:/config:ro
+    depends_on:
+      init:
+        condition: service_completed_successfully
+
+  # zkapi serverd in direct key mode against keyd.
+  serverd:
+    <<: *service
+    image: ghcr.io/dmarzzz/lunar-zkapi@sha256:__ZKAPI_DIGEST__
+    command: ["server"]
+    environment:
+      <<: *lease
+      RUST_LOG: info
+      ZKAPI_RPC_URL: ${ZKAPI_RPC_URL}
+      ZKAPI_STATE_SEED: ${ZKAPI_STATE_SEED}
+      ZKAPI_CLEAR_SEED: ${ZKAPI_CLEAR_SEED}
+      ZKAPI_OPENROUTER_MANAGEMENT_KEY: ${KEYD_MANAGEMENT_KEY}
+      ZKAPI_REQUEST_LIMIT_MAX_USD_MICROS: "6000000"
+    volumes:
+      - config:/config:ro
+      - data:/data
+    depends_on:
+      db-init:
+        condition: service_completed_successfully
+      indexer:
+        condition: service_started
+      challenger:
+        condition: service_started
+      keyd:
+        condition: service_started
+      shim:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "-m", "5", "-o", "/dev/null", "http://127.0.0.1:18720/health"]
+      interval: 30s
+      timeout: 6s
+      retries: 3
+      start_period: 120s
+
+  # Quotes from the CVM's guest agent over sha256(manifest, endpoint key,
+  # nonce). The endpoint key is the edge's TLS key, or keyd's onion key.
+  attest:
+    <<: *service
+    image: ghcr.io/dmarzzz/lunar-attest@sha256:__ATTEST_DIGEST__
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        case "$$(sed -n 's/^KEYD_HOST=//p' /config/stack.env)" in
+          *.onion) set -- --onion-pubkey /config/onion-keyd.pub ;;
+          *) set -- --tls-cert /config/leaf.crt ;;
+        esac
+        exec attest --listen 0.0.0.0:18723 --backend dstack --manifest /config/lunar.json "$$@"
+    volumes:
+      - config:/config:ro
+      - /var/run/dstack.sock:/var/run/dstack.sock
+    depends_on:
+      init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:18723/attestation?nonce=00000000000000000000000000000000"]
+      interval: 300s
+      timeout: 30s
+      retries: 3
+      start_period: 30s
+
+  # TLS ends here, inside the CVM, with a key that never leaves it. The only
+  # published ports. Reached without the s suffix, Phala's gateway speaks plain
+  # http to them and gets an error, so no request can skip the passthrough.
+  edge:
+    <<: *service
+    image: ghcr.io/dmarzzz/lunar-edge@sha256:__EDGE_DIGEST__
+    command:
+      - --cert=/tls/leaf.crt
+      - --key=/tls/leaf.key
+      - --static-config=/config/lunar.json
+      - --proofs-dir=/srv/proofs
+      - --anvil=rpc:8545
+      - --serverd=serverd:18720
+      - --indexer=indexer:18721
+      - --keyd=keyd:18722
+      - --attest=attest:18723
+      - --rpc-listen=0.0.0.0:18711
+      - --server-listen=0.0.0.0:18712
+      - --indexer-listen=0.0.0.0:18713
+      - --keyd-listen=0.0.0.0:18714
+      - --verifier-listen=0.0.0.0:18715
+    ports:
+      - "18711:18711"
+      - "18712:18712"
+      - "18713:18713"
+      - "18714:18714"
+      - "18715:18715"
+    networks:
+      backend:
+        ipv4_address: 172.30.77.10
+    volumes:
+      - config:/config:ro
+      - tls:/tls:ro
+    depends_on:
+      init:
+        condition: service_completed_successfully
+      rpc:
+        condition: service_started
+      serverd:
+        condition: service_started
+      attest:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "--no-check-certificate", "https://127.0.0.1:18712/config.json"]
+      interval: 30s
+      timeout: 6s
+      retries: 3
+
+  # Tor: the edge's rpc, server and keyd listeners as three onion services.
+  # The keys are made inside the CVM and stay on its encrypted disk.
+  onion:
+    <<: *service
+    image: ghcr.io/dmarzzz/lunar-sidecar@sha256:__SIDECAR_DIGEST__
+    command: ["onion"]
+    environment:
+      EDGE_IP: 172.30.77.10
+    volumes:
+      - onion:/onion
+    depends_on:
+      edge:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "grep", "-q", "Bootstrapped 100%", "/tmp/tor.log"]
+      interval: 30s
+      timeout: 6s
+      retries: 3
+      start_period: 300s
+
+networks:
+  backend:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.30.77.0/24
+          # Dynamic addresses stay clear of the edge's fixed one.
+          ip_range: 172.30.77.128/25
+  signing:
+    driver: bridge
+  models:
+    driver: bridge
+
+# All on the CVM's disk, encrypted with a key from Phala's KMS. They survive a
+# stop, a reboot and an upgrade, and are gone when the CVM or the GPU rental is
+# deleted.
+volumes:
+  config:
+  pki:
+  tls:
+  onion:
+  data:
+  keyd:
+  models:

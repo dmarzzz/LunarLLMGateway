@@ -1,0 +1,124 @@
+# Builds the container images of deploy/phala/compose.yml and pushes them to
+# GHCR, on a version tag only. The last job collects their digests into
+# images.env, the input of deploy/phala/render.sh (docs/PHALA.md, "Release").
+name: images
+
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: images-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: hadolint
+        run: |
+          for f in deploy/docker/Dockerfile.go deploy/docker/Dockerfile.zkapi deploy/docker/Dockerfile.sidecar; do
+            echo "$f"
+            docker run --rm -i hadolint/hadolint:v2.16.1@sha256:e34c5043282e5d76212d5aff8e0cf002fb9348d6ccf19bd487b4a4675a16ff6d < "$f"
+          done
+      - name: shellcheck
+        run: shellcheck -x deploy/docker/*.sh deploy/phala/*.sh
+      - name: compose
+        run: |
+          zeros=$(printf '0%.0s' $(seq 64))
+          for n in SIDECAR ZKAPI SIGNER KEYD ATTEST EDGE; do echo "$n=sha256:$zeros"; done > images.env
+          deploy/phala/render.sh images.env
+          deploy/phala/render.sh --cpu images.env
+
+  build:
+    needs: lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      matrix:
+        include:
+          - {name: SIDECAR, image: lunar-sidecar, file: deploy/docker/Dockerfile.sidecar, context: ., target: ""}
+          - {name: ZKAPI, image: lunar-zkapi, file: deploy/docker/Dockerfile.zkapi, context: ., target: ""}
+          # The fork's own signer image, unchanged.
+          - {name: SIGNER, image: lunar-signer, file: third_party/zkapi/docker/aws/signer/Dockerfile, context: third_party/zkapi/docker/aws/signer, target: ""}
+          - {name: KEYD, image: lunar-keyd, file: deploy/docker/Dockerfile.go, context: ., target: keyd}
+          - {name: ATTEST, image: lunar-attest, file: deploy/docker/Dockerfile.go, context: ., target: attest}
+          - {name: EDGE, image: lunar-edge, file: deploy/docker/Dockerfile.go, context: ., target: edge}
+    steps:
+      # The submodule commit must be pushed to dmarzzz/zkapi before the tag.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.file }}
+          target: ${{ matrix.target }}
+          platforms: linux/amd64
+          push: true
+          # One plain image manifest, so the digest names the image itself.
+          provenance: false
+          sbom: false
+          # The compose names ghcr.io/dmarzzz. github.ref_name is the tag.
+          tags: ghcr.io/dmarzzz/${{ matrix.image }}:${{ github.ref_name }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+      - name: record the digest
+        env:
+          NAME: ${{ matrix.name }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "$NAME=$DIGEST" > "digest-$NAME.env"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: digest-${{ matrix.name }}
+          path: digest-${{ matrix.name }}.env
+          if-no-files-found: error
+
+  digests:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: digest-*
+          merge-multiple: true
+          path: digests
+      - name: render the compose files
+        run: |
+          sort digests/*.env > images.env
+          deploy/phala/render.sh images.env
+          deploy/phala/render.sh --cpu images.env
+          { echo '```'; cat images.env; sha256sum run/phala/compose.yml run/phala/compose.cpu.yml; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: |
+            images.env
+            run/phala/compose.yml
+            run/phala/compose.cpu.yml
+          if-no-files-found: error

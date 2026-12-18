@@ -1,0 +1,11 @@
+# Everything but what Dockerfile.zkapi copies (run/ holds secrets).
+*
+!third_party/zkapi/Cargo.toml
+!third_party/zkapi/Cargo.lock
+!third_party/zkapi/crates
+!third_party/zkapi/protocol
+!deploy/docker/zkapi-run.sh
+**/target
+**/node_modules
+**/.env*
+**/*.db
