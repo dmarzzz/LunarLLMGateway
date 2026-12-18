@@ -1,0 +1,18 @@
+# deploy/local/leaf.cnf: openssl request + extension template of the local TLS
+# leaf certificate (scripts/local-ca.sh). __SAN__ is replaced with the SAN list,
+# e.g. IP:127.0.0.1,DNS:localhost[,DNS:<onion>].
+[req]
+prompt = no
+distinguished_name = dn
+
+[dn]
+O = LunarLLMGateway local
+CN = lunar-local
+
+[leaf_ext]
+basicConstraints = critical, CA:FALSE
+keyUsage = critical, digitalSignature, keyEncipherment
+extendedKeyUsage = serverAuth
+subjectAltName = __SAN__
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid:always
