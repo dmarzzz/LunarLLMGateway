@@ -1,0 +1,32 @@
+# deploy/local/torrc.tmpl: torrc of our own, user-level Tor instance, rendered
+# by scripts/onion-up.sh to run/onion/torrc (the __NAME__ placeholders). The
+# system Tor, its torrc and /var/lib/tor are never read or changed.
+#
+# Why three onions: the manifest has one origin per service, and the RPC, the
+# protocol server and keyd each answer on their own edge listener. One onion
+# could only tell them apart by port.
+#
+# Why only port 443: zkapi-clientd's CONNECT bridge (zkapi-walletd's only way
+# out) refuses every other port. The indexer needs no onion of its own: the
+# server origin also serves /v1/tree/*.
+#
+# TLS stays on top of the onion connection (local CA leaf for the three names):
+# the client accepts https endpoints only.
+
+DataDirectory __ONION_DIR__/tor-data
+PidFile __ONION_DIR__/tor.pid
+RunAsDaemon 0
+Log notice file __LOG_DIR__/onion-tor.log
+
+# A client port for hosts whose system Tor is missing or down. zkapi-clientd
+# separates conversations by SOCKS credentials, so isolation is required.
+SocksPort 127.0.0.1:__SOCKS_PORT__ IsolateSOCKSAuth
+
+HiddenServiceDir __ONION_DIR__/hs-rpc
+HiddenServicePort 443 127.0.0.1:__RPC_EDGE_PORT__
+
+HiddenServiceDir __ONION_DIR__/hs-server
+HiddenServicePort 443 127.0.0.1:__SERVER_EDGE_PORT__
+
+HiddenServiceDir __ONION_DIR__/hs-keyd
+HiddenServicePort 443 127.0.0.1:__KEYD_EDGE_PORT__
