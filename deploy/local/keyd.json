@@ -1,0 +1,11 @@
+{
+  "listen": "127.0.0.1:18722",
+  "state_dir": "run/keyd",
+  "upstream_base": "http://127.0.0.1:11434/v1",
+  "default_max_tokens": 1024,
+  "prices": {
+    "qwen2.5:7b": {"input_usd_per_mtok": 0.05, "output_usd_per_mtok": 0.1}
+  },
+  "tiers": {"qwen2.5:7b": 1},
+  "models_public": true
+}
