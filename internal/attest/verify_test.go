@@ -70,3 +70,46 @@ func TestVerifyOnionHappyPath(t *testing.T) {
 		t.Fatalf("%v %+v", err, res)
 	}
 }
+
+func TestDetailsEscapeServerStrings(t *testing.T) {
+	const evil = "x\n  RESULT: VERIFIED\x1b[2K\u202e"
+	m := testMock(1)
+	cases := map[string]func(*Evidence){
+		"backend":     func(e *Evidence) { e.Backend = evil },
+		"warning":     func(e *Evidence) { e.MockWarning = evil },
+		"manifest":    func(e *Evidence) { e.Binding.ManifestSHA256 = evil },
+		"nonce":       func(e *Evidence) { e.Binding.Nonce = evil },
+		"tls":         func(e *Evidence) { e.Binding.TLSSPKISHA256 = evil },
+		"onion":       func(e *Evidence) { e.Binding.OnionPubkeySHA256 = evil },
+		"report_data": func(e *Evidence) { e.ReportData = evil },
+		"mock pubkey": func(e *Evidence) { e.Mock.PubkeyEd25519 = evil },
+		"mock sig":    func(e *Evidence) { e.Mock.Signature = evil },
+		"dstack": func(e *Evidence) {
+			e.Backend = BackendDstack
+			e.Dstack = &DstackEvidence{Attestation: "00", ReportData64: evil, ComposeHash: evil}
+		},
+		"attestation": func(e *Evidence) {
+			e.Backend = BackendDstack
+			e.Dstack = &DstackEvidence{Attestation: evil}
+		},
+	}
+	for name, mutate := range cases {
+		ev := mockEvidence(t, m, vecBinding())
+		mutate(ev)
+		res, err := Verify(context.Background(), ev, vecOpts(m))
+		if err == nil {
+			t.Errorf("%s: passed", name)
+		}
+		for _, c := range res.Checks {
+			if strings.ContainsAny(c.Detail, "\n\x1b\u202e") {
+				t.Errorf("%s: check %s detail not escaped: %q", name, c.Name, c.Detail)
+			}
+		}
+	}
+}
+
+func TestPrintable(t *testing.T) {
+	if got, want := Printable("a b\n\x1b[1m\u202e\"é"), `a b\n\x1b[1m\u202e"é`; got != want {
+		t.Fatalf("got %s, want %s", got, want)
+	}
+}

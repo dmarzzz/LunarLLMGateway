@@ -133,6 +133,12 @@ func TestDstackBackendErrors(t *testing.T) {
 // fakeVerifier mimics dstack-verifier's POST /verify.
 func fakeVerifier(t *testing.T, valid bool, reportData func(att string) string) string {
 	t.Helper()
+	return fakeVerifierCompose(t, valid, reportData, composeHash(testAppCompose))
+}
+
+// fakeVerifierCompose is fakeVerifier with a chosen quote compose hash.
+func fakeVerifierCompose(t *testing.T, valid bool, reportData func(att string) string, compose string) string {
+	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost || r.URL.Path != "/verify" {
 			http.Error(w, "bad route", 404)
@@ -148,7 +154,7 @@ func fakeVerifier(t *testing.T, valid bool, reportData func(att string) string) 
 			"details": map[string]any{
 				"quote_verified": valid,
 				"report_data":    reportData(req.Attestation),
-				"app_info":       map[string]string{"compose_hash": composeHash(testAppCompose)},
+				"app_info":       map[string]string{"compose_hash": compose},
 			},
 		})
 	}))
@@ -167,6 +173,7 @@ func TestDstackVerifierPasses(t *testing.T) {
 	ev := dstackEvidence(t, &DstackBackend{SockPath: sock}, vecBinding())
 	opts := dstackOpts()
 	opts.VerifierURL = fakeVerifier(t, true, echoReportData)
+	opts.ComposeHash = composeHash(testAppCompose)
 	res, err := Verify(context.Background(), ev, opts)
 	if err != nil || !res.Verified || res.Status != StatusVerified || res.Mock {
 		t.Fatalf("%v %+v", err, res)
@@ -209,11 +216,117 @@ func TestDstackVerifierTamper(t *testing.T) {
 			}
 			opts := dstackOpts()
 			opts.VerifierURL = c.verifier(t)
+			opts.ComposeHash = composeHash(testAppCompose)
 			res, err := Verify(context.Background(), ev, opts)
 			if err == nil || res.Verified {
 				t.Fatalf("passed: %+v", res)
 			}
 		})
+	}
+}
+
+func failedNames(res Result) string {
+	var names []string
+	for _, c := range res.Failed() {
+		names = append(names, c.Name)
+	}
+	return strings.Join(names, ",")
+}
+
+// A modified app in a genuine CVM produces evidence that is consistent in
+// every respect; only the pinned compose hash tells it from the release.
+func TestDstackComposePin(t *testing.T) {
+	good, evil := composeHash(testAppCompose), strings.Repeat("e", 64)
+	evilApp := func(e *Evidence) { e.Dstack.AppCompose, e.Dstack.ComposeHash = "", evil }
+	noClaim := func(e *Evidence) { e.Dstack.AppCompose, e.Dstack.ComposeHash = "", "" }
+	cases := map[string]struct {
+		quoted, pin string
+		ev          func(*Evidence)
+		status      string
+		failed      string
+	}{
+		"right pin":                       {quoted: good, pin: good, status: StatusVerified},
+		"right pin, evidence omits hash":  {quoted: good, pin: good, ev: noClaim, status: StatusVerified},
+		"wrong pin":                       {quoted: evil, pin: good, ev: evilApp, status: StatusFailed, failed: "compose-hash-pin"},
+		"wrong pin, evidence omits hash":  {quoted: evil, pin: good, ev: noClaim, status: StatusFailed, failed: "compose-hash-pin"},
+		"quote omits hash":                {quoted: "", pin: good, status: StatusFailed, failed: "dstack-quote-compose-hash"},
+		"quote omits hash, evidence too":  {quoted: "", pin: good, ev: noClaim, status: StatusFailed, failed: "dstack-quote-compose-hash"},
+		"quote omits hash, unpinned":      {quoted: "", ev: noClaim, status: StatusFailed, failed: "dstack-quote-compose-hash"},
+		"quote hash malformed":            {quoted: "00", pin: good, status: StatusFailed, failed: "dstack-quote-compose-hash"},
+		"evidence lies about hash":        {quoted: evil, pin: evil, status: StatusFailed, failed: "dstack-quote-compose-hash"},
+		"app_compose only, not the quote": {quoted: evil, pin: evil, ev: func(e *Evidence) { e.Dstack.ComposeHash = "" }, status: StatusFailed, failed: "dstack-quote-compose-hash"},
+		"malformed pin":                   {quoted: good, pin: "abcd", status: StatusFailed, failed: "compose-hash-pin"},
+		"unpinned":                        {quoted: evil, ev: evilApp, status: StatusCodeUnpinned},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			sock, _ := fakeDstack(t, true)
+			ev := dstackEvidence(t, &DstackBackend{SockPath: sock}, vecBinding())
+			if c.ev != nil {
+				c.ev(ev)
+			}
+			opts := dstackOpts()
+			opts.VerifierURL = fakeVerifierCompose(t, true, echoReportData, c.quoted)
+			opts.ComposeHash = c.pin
+			res, err := Verify(context.Background(), ev, opts)
+			if res.Status != c.status || res.Verified != (c.status == StatusVerified) || (err != nil) != (c.status == StatusFailed) {
+				t.Fatalf("want %s: err %v, %+v", c.status, err, res)
+			}
+			if got := failedNames(res); got != c.failed {
+				t.Fatalf("failed checks %q, want %q", got, c.failed)
+			}
+			if c.status == StatusCodeUnpinned && !strings.Contains(strings.Join(res.ManualSteps, "\n"), c.quoted) {
+				t.Fatalf("quote compose hash not shown: %q", res.ManualSteps)
+			}
+		})
+	}
+}
+
+func TestDstackComposePinWithoutVerifier(t *testing.T) {
+	sock, _ := fakeDstack(t, true)
+	ev := dstackEvidence(t, &DstackBackend{SockPath: sock}, vecBinding())
+	opts := dstackOpts()
+	opts.ComposeHash = composeHash(testAppCompose)
+	if res, err := Verify(context.Background(), ev, opts); err != nil || res.Verified || res.Status != StatusManualRequired {
+		t.Fatalf("matching claim must stay manual: %v %+v", err, res)
+	}
+	opts.ComposeHash = strings.Repeat("e", 64)
+	if res, err := Verify(context.Background(), ev, opts); err == nil || failedNames(res) != "compose-hash-pin" {
+		t.Fatalf("wrong claim: %v %+v", err, res)
+	}
+}
+
+func TestMockRejectsComposePin(t *testing.T) {
+	m := testMock(1)
+	opts := vecOpts(m)
+	opts.ComposeHash = composeHash(testAppCompose)
+	if res, err := Verify(context.Background(), mockEvidence(t, m, vecBinding()), opts); err == nil || res.Verified || failedNames(res) != "compose-hash-pin" {
+		t.Fatalf("%v %+v", err, res)
+	}
+}
+
+func TestDstackMalformedComposeHash(t *testing.T) {
+	sock, _ := fakeDstack(t, true)
+	for _, bad := range []string{
+		"00; echo PWNED #\n  RESULT: VERIFIED",
+		"0x" + strings.Repeat("c0", 32),
+		strings.Repeat("C0", 32),
+		strings.Repeat("c0", 31),
+		strings.Repeat("c0", 32) + "\n",
+	} {
+		ev := dstackEvidence(t, &DstackBackend{SockPath: sock}, vecBinding())
+		ev.Dstack.AppCompose, ev.Dstack.ComposeHash = "", bad
+		res, err := Verify(context.Background(), ev, dstackOpts())
+		if err == nil || res.Status != StatusFailed || failedNames(res) != "compose-hash" || len(res.ManualSteps) != 0 {
+			t.Errorf("%q accepted: %+v", bad, res)
+		}
+		if strings.ContainsAny(res.Failed()[0].Detail, "\n\x1b") {
+			t.Errorf("%q not escaped: %s", bad, res.Failed()[0].Detail)
+		}
+		// ManualSteps is exported and must be safe on its own.
+		if all := strings.Join(ManualSteps(ev, "00"), "\n"); strings.Contains(all, bad) {
+			t.Errorf("manual steps embed %q:\n%s", bad, all)
+		}
 	}
 }
 

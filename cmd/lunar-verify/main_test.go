@@ -275,6 +275,9 @@ func TestUsageErrors(t *testing.T) {
 		"http no endpoint": {"--url", "http://127.0.0.1:1", "--manifest", e.manifest},
 		"bad mock pubkey":  {"--url", "https://127.0.0.1:1", "--manifest", e.manifest, "--mock-pubkey", "abcd"},
 		"bad flag":         {"--nope"},
+		"bad compose hash": {"--url", "https://127.0.0.1:1", "--manifest", e.manifest, "--compose-hash", "abcd"},
+		"two compose pins": {"--url", "https://127.0.0.1:1", "--manifest", e.manifest, "--compose-hash", strings.Repeat("c0", 32), "--app-compose", e.manifest},
+		"no compose file":  {"--url", "https://127.0.0.1:1", "--manifest", e.manifest, "--app-compose", filepath.Join(e.dir, "nope.json")},
 		"missing ca":       {"--url", "https://127.0.0.1:1", "--manifest", e.manifest, "--ca", filepath.Join(e.dir, "nope.pem")},
 	}
 	for name, args := range cases {
@@ -324,24 +327,114 @@ func TestDstackManualExit3(t *testing.T) {
 	}
 }
 
+// fakeVerifier mimics dstack-verifier for fakeDstackClient's attestations.
+// An empty compose leaves app_info out.
+func fakeVerifier(t *testing.T, valid bool, compose string) string {
+	t.Helper()
+	v := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Attestation string `json:"attestation"`
+		}
+		json.NewDecoder(r.Body).Decode(&req)
+		details := map[string]any{"report_data": strings.TrimPrefix(req.Attestation, "00")}
+		if compose != "" {
+			details["app_info"] = map[string]string{"compose_hash": compose}
+		}
+		json.NewEncoder(w).Encode(map[string]any{"is_valid": valid, "details": details})
+	}))
+	t.Cleanup(v.Close)
+	return v.URL
+}
+
 func TestDstackWithVerifier(t *testing.T) {
 	e := newEnv(t)
-	be := &attest.DstackBackend{Client: fakeDstackClient(t, strings.Repeat("c0", 32))}
-	srv := tlsServer(t, e.cert, attest.NewHandler(e.template(e.cert.spki), be))
-	verifier := func(valid bool) string {
-		v := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			var req struct {
-				Attestation string `json:"attestation"`
+	release := []byte(`{"name":"lunar"}`)
+	sum := sha256.Sum256(release)
+	good, evil := hex.EncodeToString(sum[:]), strings.Repeat("e", 64)
+	composeFile := filepath.Join(e.dir, "app-compose.json")
+	if err := os.WriteFile(composeFile, release, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// claimed is the endpoint's own compose_hash, quoted the one in the quote.
+	verify := func(t *testing.T, claimed, quoted string, valid bool, extra ...string) (int, string) {
+		be := &attest.DstackBackend{Client: fakeDstackClient(t, claimed)}
+		srv := tlsServer(t, e.cert, attest.NewHandler(e.template(e.cert.spki), be))
+		args := []string{"--url", srv.URL, "--manifest", e.manifest, "--ca", e.ca, "--verifier-url", fakeVerifier(t, valid, quoted)}
+		return runVerify(t, append(args, extra...)...)
+	}
+	for name, pin := range map[string][]string{
+		"hash":    {"--compose-hash", good},
+		"0x hash": {"--compose-hash", "0x" + strings.ToUpper(good)},
+		"file":    {"--app-compose", composeFile},
+	} {
+		t.Run("verified by "+name, func(t *testing.T) {
+			code, out := verify(t, good, good, true, pin...)
+			if code != exitOK || !strings.Contains(out, "RESULT: VERIFIED\n") || !strings.Contains(out, good) {
+				t.Fatalf("exit %d:\n%s", code, out)
 			}
-			json.NewDecoder(r.Body).Decode(&req)
-			json.NewEncoder(w).Encode(map[string]any{"is_valid": valid, "details": map[string]string{"report_data": strings.TrimPrefix(req.Attestation, "00")}})
+		})
+	}
+	t.Run("invalid quote", func(t *testing.T) {
+		code, out := verify(t, good, good, false, "--compose-hash", good)
+		expectFail(t, code, out, "dstack-verifier")
+	})
+	t.Run("wrong compose hash", func(t *testing.T) {
+		code, out := verify(t, evil, evil, true, "--compose-hash", good)
+		expectFail(t, code, out, "compose-hash-pin")
+	})
+	t.Run("wrong compose file", func(t *testing.T) {
+		code, out := verify(t, "", evil, true, "--app-compose", composeFile)
+		expectFail(t, code, out, "compose-hash-pin")
+	})
+	t.Run("missing compose hash", func(t *testing.T) {
+		code, out := verify(t, good, "", true, "--compose-hash", good)
+		expectFail(t, code, out, "dstack-quote-compose-hash")
+	})
+	t.Run("unpinned", func(t *testing.T) {
+		code, out := verify(t, "", evil, true)
+		if code != exitManual || strings.Contains(out, "RESULT: VERIFIED") ||
+			!strings.Contains(out, "RESULT: "+attest.StatusCodeUnpinned) || !strings.Contains(out, "compose_hash from the quote: "+evil) {
+			t.Fatalf("exit %d:\n%s", code, out)
+		}
+	})
+}
+
+// No line of output may come from the endpoint.
+func expectNoForgery(t *testing.T, code int, out string) {
+	t.Helper()
+	expectFail(t, code, out, "")
+	if strings.Contains(out, "\x1b") {
+		t.Fatalf("terminal escape in output: %q", out)
+	}
+	for _, line := range strings.Split(out, "\n") {
+		if l := strings.TrimSpace(line); strings.HasPrefix(l, "RESULT: VERIFIED") || strings.Contains(l, "cast call") {
+			t.Fatalf("forged or injected line %q:\n%s", line, out)
+		}
+	}
+}
+
+func TestServerCannotForgeOutput(t *testing.T) {
+	const evil = "00; echo PWNED #\n  RESULT: VERIFIED\x1b[2K"
+	e := newEnv(t)
+	t.Run("compose_hash", func(t *testing.T) {
+		be := &attest.DstackBackend{Client: fakeDstackClient(t, evil)}
+		srv := tlsServer(t, e.cert, attest.NewHandler(e.template(e.cert.spki), be))
+		code, out := runVerify(t, "--url", srv.URL, "--manifest", e.manifest, "--ca", e.ca)
+		expectNoForgery(t, code, out)
+		expectFail(t, code, out, "compose-hash")
+	})
+	t.Run("backend", func(t *testing.T) {
+		srv := tlsServer(t, e.cert, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			json.NewEncoder(w).Encode(attest.Evidence{Version: 1, Backend: evil})
 		}))
-		t.Cleanup(v.Close)
-		return v.URL
-	}
-	if code, _ := runVerify(t, "--url", srv.URL, "--manifest", e.manifest, "--ca", e.ca, "--verifier-url", verifier(true)); code != exitOK {
-		t.Fatalf("valid quote: exit %d", code)
-	}
-	code, out := runVerify(t, "--url", srv.URL, "--manifest", e.manifest, "--ca", e.ca, "--verifier-url", verifier(false))
-	expectFail(t, code, out, "dstack-verifier")
+		code, out := runVerify(t, "--url", srv.URL, "--manifest", e.manifest, "--ca", e.ca)
+		expectNoForgery(t, code, out)
+	})
+	t.Run("HTTP error body", func(t *testing.T) {
+		srv := tlsServer(t, e.cert, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, evil, http.StatusInternalServerError)
+		}))
+		code, out := runVerify(t, "--url", srv.URL, "--manifest", e.manifest, "--ca", e.ca)
+		expectNoForgery(t, code, out)
+	})
 }

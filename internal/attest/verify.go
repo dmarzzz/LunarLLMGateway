@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -21,6 +22,7 @@ const (
 	StatusVerified       = "VERIFIED"
 	StatusMockVerified   = "MOCK-VERIFIED (NOT A TEE)"
 	StatusManualRequired = "UNVERIFIED-MANUAL"
+	StatusCodeUnpinned   = "UNVERIFIED-CODE-IDENTITY"
 	StatusFailed         = "FAILED"
 )
 
@@ -32,7 +34,12 @@ type VerifyOptions struct {
 	OnionPubkeySHA256 string            // expected onion key sha256 (onion mode; overrides TLS)
 	MockPubkey        ed25519.PublicKey // pinned mock key; mock evidence fails without it
 	VerifierURL       string            // optional dstack-verifier base URL
-	HTTPClient        *http.Client      // for the dstack-verifier; default has a 60s timeout
+	// ComposeHash is the sha256 (64 lowercase hex digits) of the published
+	// release's app-compose. It is the only thing that identifies the code in
+	// the CVM: the manifest hash is merely a claim made by that code. dstack
+	// evidence is never VERIFIED without it.
+	ComposeHash string
+	HTTPClient  *http.Client // for the dstack-verifier; default has a 60s timeout
 }
 
 // Check is one named verification step.
@@ -44,7 +51,7 @@ type Check struct {
 
 // Result is the outcome of Verify. Verified is true only when every check
 // passed and the evidence was verified end to end (mock counts, with its
-// warning; dstack without a verifier does not).
+// warning; dstack without a verifier or without a pinned compose hash does not).
 type Result struct {
 	Backend     string
 	Status      string
@@ -130,6 +137,9 @@ func Verify(ctx context.Context, ev *Evidence, opts VerifyOptions) (Result, erro
 }
 
 func verifyMock(res *Result, ev *Evidence, opts VerifyOptions, rd [32]byte) {
+	if opts.ComposeHash != "" {
+		res.add("compose-hash-pin", false, "a compose hash is pinned, but mock evidence carries no code identity")
+	}
 	res.add("mock-warning", ev.MockWarning == MockWarningText, "mock_warning %q", ev.MockWarning)
 	if ev.Mock == nil {
 		res.add("mock-signature", false, "evidence has no mock section")
@@ -179,13 +189,31 @@ func verifyDstack(ctx context.Context, res *Result, ev *Evidence, opts VerifyOpt
 		return
 	}
 	res.add("dstack-report-data-64", eq(d.ReportData64, want64), "report_data sent to dstack %s, expected %s", short(d.ReportData64), short(want64))
-	if d.AppCompose != "" && d.ComposeHash != "" {
+	if d.ComposeHash != "" && !IsComposeHash(d.ComposeHash) {
+		res.add("compose-hash", false, "evidence compose_hash %s is not 64 lowercase hex digits", short(d.ComposeHash))
+		return
+	}
+	if opts.ComposeHash != "" && !IsComposeHash(opts.ComposeHash) {
+		res.add("compose-hash-pin", false, "pinned compose hash %s is not 64 lowercase hex digits", short(opts.ComposeHash))
+		return
+	}
+	// claimed is what the endpoint says it runs. It can only make checks
+	// fail; trust comes from the quote's compose hash matching the pin.
+	claimed := d.ComposeHash
+	if d.AppCompose != "" {
 		sum := sha256.Sum256([]byte(d.AppCompose))
 		got := hex.EncodeToString(sum[:])
-		res.add("compose-hash", eq(got, d.ComposeHash), "sha256(app_compose) %s, compose_hash %s", short(got), short(d.ComposeHash))
+		if claimed == "" {
+			claimed = got
+		}
+		res.add("compose-hash", eq(got, claimed), "sha256(app_compose) %s, compose_hash %s", short(got), short(d.ComposeHash))
 	}
 
 	if opts.VerifierURL == "" {
+		if opts.ComposeHash != "" && claimed != "" {
+			res.add("compose-hash-pin", eq(claimed, opts.ComposeHash),
+				"evidence compose_hash %s (claimed, not yet checked against the quote), pinned %s", short(claimed), short(opts.ComposeHash))
+		}
 		res.Status = StatusManualRequired
 		res.ManualSteps = ManualSteps(ev, want64)
 		return
@@ -202,10 +230,18 @@ func verifyDstack(ctx context.Context, res *Result, ev *Evidence, opts VerifyOpt
 	got := strings.ToLower(vr.Details.ReportData)
 	res.add("dstack-quote-report-data", strings.HasPrefix(got, want64),
 		"quote report_data %s, expected %s", short(got), short(want64))
-	if vr.Details.AppInfo.ComposeHash != "" && d.ComposeHash != "" {
-		res.add("dstack-quote-compose-hash", eq(strings.ToLower(vr.Details.AppInfo.ComposeHash), d.ComposeHash),
-			"quote compose_hash %s, evidence %s", short(vr.Details.AppInfo.ComposeHash), short(d.ComposeHash))
+	quoted := strings.ToLower(vr.Details.AppInfo.ComposeHash)
+	if !res.add("dstack-quote-compose-hash", IsComposeHash(quoted) && (claimed == "" || eq(quoted, claimed)),
+		"quote compose_hash %s (must be present), evidence %s", short(quoted), short(claimed)) {
+		return
 	}
+	if opts.ComposeHash == "" {
+		res.Status = StatusCodeUnpinned
+		res.ManualSteps = unpinnedSteps(quoted)
+		return
+	}
+	res.add("compose-hash-pin", eq(quoted, opts.ComposeHash),
+		"quote compose_hash %s, pinned %s", short(quoted), short(opts.ComposeHash))
 	if len(res.Failed()) == 0 {
 		res.Verified = true
 		res.Status = StatusVerified
@@ -237,7 +273,7 @@ func callVerifier(ctx context.Context, opts VerifyOptions, attestation string) (
 		return nil, fmt.Errorf("POST %s: %w", url, err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return nil, fmt.Errorf("POST %s: HTTP %d: %s", url, resp.StatusCode, truncate(string(data), 200))
+		return nil, fmt.Errorf("POST %s: HTTP %d: %q", url, resp.StatusCode, truncate(string(data), 200))
 	}
 	var vr verifierResponse
 	if err := json.Unmarshal(data, &vr); err != nil {
@@ -248,41 +284,81 @@ func callVerifier(ctx context.Context, opts VerifyOptions, attestation string) (
 
 // ManualSteps lists how to verify dstack evidence by hand when no
 // dstack-verifier is configured. want64 is the expected 64-byte report_data
-// in hex.
+// in hex. The evidence is server-controlled, so its compose hash is only
+// quoted (and put into the cast command) if it is well-formed.
 func ManualSteps(ev *Evidence, want64 string) []string {
 	d := ev.Dstack
-	compose := "(missing from evidence)"
+	compose, castArg := "(missing from evidence)", "<compose_hash from the quote>"
 	if d != nil && d.ComposeHash != "" {
-		compose = d.ComposeHash
+		compose = "(malformed in evidence)"
+		if IsComposeHash(d.ComposeHash) {
+			compose, castArg = d.ComposeHash, d.ComposeHash
+		}
 	}
 	return []string{
-		"compose_hash: " + compose,
+		"compose_hash: " + compose + " (claimed by the endpoint, not verified)",
 		"expected report_data (64 bytes, zero-padded): " + want64,
 		"1. Save the evidence's dstack.attestation hex. Check it with a dstack-verifier " +
 			"(github.com/Dstack-TEE/dstack, dstack/verifier): " +
 			`curl -s -H 'Content-Type: application/json' -d '{"attestation":"<hex>"}' http://localhost:8080/verify | jq ` +
 			"and require is_valid=true and details.report_data == the expected report_data above, " +
-			"or rerun lunar-verify with --verifier-url.",
+			"or rerun lunar-verify with --verifier-url and --compose-hash.",
 		"2. Or extract the TDX quote (attestation MessagePack field platform.data.quote) and check it with Phala's API: " +
 			`curl -s -X POST https://cloud-api.phala.com/api/v1/attestations/verify -H 'Content-Type: application/json' -d '{"hex":"<quote hex>"}' ` +
 			"(require quote.verified=true), or offline with dcap-qvl (github.com/Phala-Network/dcap-qvl, `dcap-qvl verify <quote file>`). " +
 			"The quote's report_data must equal the expected report_data above.",
 		"3. Check sha256(app_compose) == compose_hash == the payload of the RTMR3 event named 'compose-hash' in the event log, " +
 			"and replay the event log to the quote's RTMR3.",
-		"4. Read app_compose: every image must be pinned by @sha256 digest and match the published release.",
+		"4. Read app_compose: every image must be pinned by @sha256 digest, and compose_hash must equal the published release's compose hash. " +
+			"A genuine quote over any other compose hash proves only that someone else's code runs in a TEE.",
 		"5. Optional: if the app is governed by a DstackApp contract, check the hash is allowed on chain: " +
-			"cast call <DstackApp address> 'allowedComposeHashes(bytes32)(bool)' 0x" + strings.TrimPrefix(compose, "0x") + " --rpc-url <rpc>",
+			"cast call <DstackApp address> 'allowedComposeHashes(bytes32)(bool)' 0x" + castArg + " --rpc-url <rpc>",
 	}
 }
+
+// unpinnedSteps says what is still missing when the quote is genuine but the
+// caller did not say which code it expects. quoted is the validated compose
+// hash from the quote.
+func unpinnedSteps(quoted string) []string {
+	return []string{
+		"compose_hash from the quote: " + quoted,
+		"1. Get the compose hash (or the exact app-compose file) of the published release from a source you trust, not from this endpoint.",
+		"2. Rerun with --compose-hash <published hash> or --app-compose <published file>.",
+	}
+}
+
+// IsComposeHash reports whether s is a sha256 in the only form accepted for
+// compose hashes: exactly 64 lowercase hex digits.
+func IsComposeHash(s string) bool { return len(s) == 64 && isLowerHex(s) }
 
 func eq(a, b string) bool {
 	return len(a) == len(b) && subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
 }
 
-// short renders a value for check details (full value, "(none)" if empty).
+// short renders a possibly server-supplied value for check details: "(none)"
+// if empty, hex as is, anything else quoted and escaped. Long values are cut.
 func short(s string) string {
-	if s == "" {
+	switch {
+	case s == "":
 		return "(none)"
+	case isLowerHex(s):
+		return truncate(s, 200)
+	default:
+		return strconv.QuoteToASCII(truncate(s, 200))
 	}
-	return s
+}
+
+// Printable escapes every non-printable character (newlines, terminal escape
+// sequences, bidi controls), so that text carrying server-supplied parts
+// stays on one line and cannot forge output.
+func Printable(s string) string {
+	var sb strings.Builder
+	for _, r := range s {
+		if strconv.IsPrint(r) {
+			sb.WriteRune(r)
+			continue
+		}
+		sb.WriteString(strings.Trim(strconv.QuoteRuneToASCII(r), "'"))
+	}
+	return sb.String()
 }

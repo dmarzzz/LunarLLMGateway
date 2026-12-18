@@ -2,12 +2,17 @@
 // it sends a fresh nonce to the attest service, then checks that the evidence
 // binds that nonce, the local copy of the deployment manifest and the TLS key
 // the endpoint actually presents (or the expected onion key), and that the
-// quote (dstack) or mock signature (mock) covers that binding.
+// quote (dstack) or mock signature (mock) covers that binding. For dstack it
+// also requires the quote's compose hash to equal the published release's: the
+// binding is only a claim made by the code in the CVM, the compose hash says
+// which code that is.
 //
-//	lunar-verify --url https://gw.example:18743 --manifest lunar.json --verifier-url http://localhost:8080
+//	lunar-verify --url https://gw.example:18743 --manifest lunar.json \
+//	    --verifier-url http://localhost:8080 --compose-hash <published sha256>
 //
 // Exit codes: 0 all checks passed, 1 a check failed, 2 usage error,
-// 3 dstack evidence is consistent but the quote needs manual verification.
+// 3 dstack evidence is consistent but not verified: the quote needs manual
+// verification, or no compose hash was pinned so the code identity is unknown.
 package main
 
 import (
@@ -59,6 +64,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	onion := fs.String("onion-pubkey", "", "onion mode: expected onion public key file (32 raw bytes or Tor hs_ed25519_public_key)")
 	mockPub := fs.String("mock-pubkey", "", "mock backend: pinned ed25519 pubkey (hex, or a file holding hex)")
 	verifierURL := fs.String("verifier-url", "", "dstack-verifier base URL (POST /verify)")
+	composeHash := fs.String("compose-hash", "", "dstack: sha256 hex of the published release's app-compose; required for VERIFIED")
+	appCompose := fs.String("app-compose", "", "dstack: the published release's app-compose file, byte for byte (instead of --compose-hash)")
 	timeout := fs.Duration("timeout", 30*time.Second, "overall timeout")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -69,6 +76,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	code, err := verify(ctx, stdout, opts{
 		baseURL: *baseURL, endpoint: *endpoint, manifest: *manifest, caFile: *caFile,
 		spkiPin: *spkiPin, onion: *onion, mockPub: *mockPub, verifierURL: *verifierURL,
+		composeHash: *composeHash, appCompose: *appCompose,
 		timeout: *timeout, extra: fs.Args(),
 	})
 	if err != nil {
@@ -78,7 +86,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			fs.Usage()
 			return exitUsage
 		}
-		fmt.Fprintln(stdout, "FAIL", err)
+		fmt.Fprintln(stdout, "FAIL", attest.Printable(err.Error()))
 		fmt.Fprintln(stdout, "RESULT: FAILED")
 		return exitFail
 	}
@@ -87,6 +95,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 
 type opts struct {
 	baseURL, endpoint, manifest, caFile, spkiPin, onion, mockPub, verifierURL string
+	composeHash, appCompose                                                   string
 	timeout                                                                   time.Duration
 	extra                                                                     []string
 }
@@ -121,6 +130,11 @@ func verify(ctx context.Context, stdout io.Writer, o opts) (int, error) {
 		}
 	}
 
+	composePin, err := parseComposePin(o.composeHash, o.appCompose)
+	if err != nil {
+		return 0, usageError{err}
+	}
+
 	ctx, cancel := context.WithTimeout(ctx, o.timeout)
 	defer cancel()
 
@@ -141,7 +155,7 @@ func verify(ctx context.Context, stdout io.Writer, o opts) (int, error) {
 	if err != nil {
 		return 0, usageError{fmt.Errorf("--manifest: %w", err)}
 	}
-	vo := attest.VerifyOptions{ManifestSHA256: manifestSHA, MockPubkey: mockKey, VerifierURL: o.verifierURL}
+	vo := attest.VerifyOptions{ManifestSHA256: manifestSHA, MockPubkey: mockKey, VerifierURL: o.verifierURL, ComposeHash: composePin}
 	if o.onion != "" {
 		pub, err := attest.ReadOnionPubkeyFile(o.onion)
 		if err != nil {
@@ -190,13 +204,13 @@ func verify(ctx context.Context, stdout io.Writer, o opts) (int, error) {
 	if isMock {
 		printBanner(stdout, ev)
 	}
-	fmt.Fprintf(stdout, "backend: %s\nnonce sent: %s\n", ev.Backend, vo.ExpectedNonce)
+	fmt.Fprintf(stdout, "backend: %s\nnonce sent: %s\n", attest.Printable(ev.Backend), vo.ExpectedNonce)
 	for _, c := range checks {
 		status := "PASS"
 		if !c.OK {
 			status = "FAIL"
 		}
-		fmt.Fprintf(stdout, "%s %-26s %s\n", status, c.Name, c.Detail)
+		fmt.Fprintf(stdout, "%s %-26s %s\n", status, c.Name, attest.Printable(c.Detail))
 	}
 	code := exitOK
 	switch {
@@ -206,6 +220,13 @@ func verify(ctx context.Context, stdout io.Writer, o opts) (int, error) {
 	case res.Status == attest.StatusManualRequired:
 		fmt.Fprintln(stdout, "RESULT: "+attest.StatusManualRequired+" - the binding is consistent, but the dstack quote was NOT verified.")
 		fmt.Fprintln(stdout, "Verify it by hand (or rerun with --verifier-url):")
+		for _, s := range res.ManualSteps {
+			fmt.Fprintln(stdout, "  "+s)
+		}
+		code = exitManual
+	case res.Status == attest.StatusCodeUnpinned:
+		fmt.Fprintln(stdout, "RESULT: "+attest.StatusCodeUnpinned+" - the quote is genuine, but the code identity was NOT checked: no --compose-hash or --app-compose given.")
+		fmt.Fprintln(stdout, "The endpoint may run any code, including code that logs prompts.")
 		for _, s := range res.ManualSteps {
 			fmt.Fprintln(stdout, "  "+s)
 		}
@@ -248,7 +269,7 @@ func fetchEvidence(ctx context.Context, client *http.Client, base, nonce string)
 		return nil, fmt.Errorf("fetch attestation: %w", err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("fetch attestation: HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		return nil, fmt.Errorf("fetch attestation: HTTP %d: %.200q", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 	var ev attest.Evidence
 	if err := json.Unmarshal(body, &ev); err != nil {
@@ -271,6 +292,28 @@ func observeSPKI(ctx context.Context, endpoint string, conf *tls.Config) (string
 		return "", fmt.Errorf("TLS %s: no peer certificate", endpoint)
 	}
 	return attest.SPKISHA256(state.PeerCertificates[0]), nil
+}
+
+// parseComposePin returns the expected compose hash from --compose-hash or
+// from the bytes of the --app-compose file ("" if neither is given).
+func parseComposePin(hash, file string) (string, error) {
+	switch {
+	case hash != "" && file != "":
+		return "", errors.New("--compose-hash and --app-compose are exclusive")
+	case file != "":
+		pin, err := attest.HashFile(file)
+		if err != nil {
+			return "", fmt.Errorf("--app-compose: %w", err)
+		}
+		return pin, nil
+	case hash != "":
+		pin := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(hash)), "0x")
+		if !attest.IsComposeHash(pin) {
+			return "", fmt.Errorf("--compose-hash %q: want 64 hex digits", hash)
+		}
+		return pin, nil
+	}
+	return "", nil
 }
 
 func parseMockPubkey(v string) (ed25519.PublicKey, error) {
