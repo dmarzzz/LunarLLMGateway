@@ -48,6 +48,7 @@ func newCert(t *testing.T) testCert {
 		Subject:               pkix.Name{CommonName: "lunar-test"},
 		NotBefore:             time.Now().Add(-time.Hour),
 		NotAfter:              time.Now().Add(time.Hour),
+		DNSNames:              []string{proxiedHost},
 		IPAddresses:           []net.IP{net.ParseIP("127.0.0.1")},
 		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
@@ -269,16 +270,19 @@ func TestTamperMockSignatureForgedKey(t *testing.T) {
 func TestUsageErrors(t *testing.T) {
 	e := newEnv(t)
 	cases := map[string][]string{
-		"no manifest":      {"--url", "https://127.0.0.1:1"},
-		"no url":           {"--manifest", e.manifest},
-		"bad url":          {"--url", "ftp://x", "--manifest", e.manifest},
-		"http no endpoint": {"--url", "http://127.0.0.1:1", "--manifest", e.manifest},
-		"bad mock pubkey":  {"--url", "https://127.0.0.1:1", "--manifest", e.manifest, "--mock-pubkey", "abcd"},
-		"bad flag":         {"--nope"},
-		"bad compose hash": {"--url", "https://127.0.0.1:1", "--manifest", e.manifest, "--compose-hash", "abcd"},
-		"two compose pins": {"--url", "https://127.0.0.1:1", "--manifest", e.manifest, "--compose-hash", strings.Repeat("c0", 32), "--app-compose", e.manifest},
-		"no compose file":  {"--url", "https://127.0.0.1:1", "--manifest", e.manifest, "--app-compose", filepath.Join(e.dir, "nope.json")},
-		"missing ca":       {"--url", "https://127.0.0.1:1", "--manifest", e.manifest, "--ca", filepath.Join(e.dir, "nope.pem")},
+		"no manifest":       {"--url", "https://127.0.0.1:1"},
+		"no url":            {"--manifest", e.manifest},
+		"bad url":           {"--url", "ftp://x", "--manifest", e.manifest},
+		"http no endpoint":  {"--url", "http://127.0.0.1:1", "--manifest", e.manifest},
+		"bad mock pubkey":   {"--url", "https://127.0.0.1:1", "--manifest", e.manifest, "--mock-pubkey", "abcd"},
+		"bad flag":          {"--nope"},
+		"bad compose hash":  {"--url", "https://127.0.0.1:1", "--manifest", e.manifest, "--compose-hash", "abcd"},
+		"two compose pins":  {"--url", "https://127.0.0.1:1", "--manifest", e.manifest, "--compose-hash", strings.Repeat("c0", 32), "--app-compose", e.manifest},
+		"no compose file":   {"--url", "https://127.0.0.1:1", "--manifest", e.manifest, "--app-compose", filepath.Join(e.dir, "nope.json")},
+		"bad os image hash": {"--url", "https://127.0.0.1:1", "--manifest", e.manifest, "--os-image-hash", "abcd"},
+		"endpoint no port":  {"--url", "https://127.0.0.1:1", "--manifest", e.manifest, "--endpoint", "127.0.0.1"},
+		"endpoint is a URL": {"--url", "https://127.0.0.1:1", "--manifest", e.manifest, "--endpoint", "a/b:1"},
+		"missing ca":        {"--url", "https://127.0.0.1:1", "--manifest", e.manifest, "--ca", filepath.Join(e.dir, "nope.pem")},
 	}
 	for name, args := range cases {
 		if code, _ := runVerify(t, args...); code != exitUsage {
@@ -327,18 +331,26 @@ func TestDstackManualExit3(t *testing.T) {
 	}
 }
 
+var testOSImage = strings.Repeat("05", 32)
+
 // fakeVerifier mimics dstack-verifier for fakeDstackClient's attestations.
-// An empty compose leaves app_info out.
-func fakeVerifier(t *testing.T, valid bool, compose string) string {
+// An empty compose leaves app_info out; edit may change the details.
+func fakeVerifier(t *testing.T, valid bool, compose string, edit func(details map[string]any)) string {
 	t.Helper()
 	v := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			Attestation string `json:"attestation"`
 		}
 		json.NewDecoder(r.Body).Decode(&req)
-		details := map[string]any{"report_data": strings.TrimPrefix(req.Attestation, "00")}
+		details := map[string]any{
+			"report_data": strings.TrimPrefix(req.Attestation, "00"), "tcb_status": "UpToDate", "advisory_ids": []string{},
+			"os_image_hash_verified": true, "os_image_is_dev": false,
+		}
 		if compose != "" {
-			details["app_info"] = map[string]string{"compose_hash": compose}
+			details["app_info"] = map[string]string{"compose_hash": compose, "os_image_hash": testOSImage}
+		}
+		if edit != nil {
+			edit(details)
 		}
 		json.NewEncoder(w).Encode(map[string]any{"is_valid": valid, "details": details})
 	}))
@@ -356,10 +368,11 @@ func TestDstackWithVerifier(t *testing.T) {
 		t.Fatal(err)
 	}
 	// claimed is the endpoint's own compose_hash, quoted the one in the quote.
+	var edit func(map[string]any)
 	verify := func(t *testing.T, claimed, quoted string, valid bool, extra ...string) (int, string) {
 		be := &attest.DstackBackend{Client: fakeDstackClient(t, claimed)}
 		srv := tlsServer(t, e.cert, attest.NewHandler(e.template(e.cert.spki), be))
-		args := []string{"--url", srv.URL, "--manifest", e.manifest, "--ca", e.ca, "--verifier-url", fakeVerifier(t, valid, quoted)}
+		args := []string{"--url", srv.URL, "--manifest", e.manifest, "--ca", e.ca, "--verifier-url", fakeVerifier(t, valid, quoted, edit)}
 		return runVerify(t, append(args, extra...)...)
 	}
 	for name, pin := range map[string][]string{
@@ -368,12 +381,40 @@ func TestDstackWithVerifier(t *testing.T) {
 		"file":    {"--app-compose", composeFile},
 	} {
 		t.Run("verified by "+name, func(t *testing.T) {
-			code, out := verify(t, good, good, true, pin...)
+			code, out := verify(t, good, good, true, append([]string{"--os-image-hash", testOSImage}, pin...)...)
 			if code != exitOK || !strings.Contains(out, "RESULT: VERIFIED\n") || !strings.Contains(out, good) {
 				t.Fatalf("exit %d:\n%s", code, out)
 			}
 		})
 	}
+	t.Run("OS image unpinned", func(t *testing.T) {
+		code, out := verify(t, good, good, true, "--compose-hash", good)
+		if code != exitManual || strings.Contains(out, "RESULT: VERIFIED") ||
+			!strings.Contains(out, "RESULT: "+attest.StatusCodeUnpinned) || !strings.Contains(out, "os_image_hash from the quote: "+testOSImage) {
+			t.Fatalf("exit %d:\n%s", code, out)
+		}
+	})
+	t.Run("wrong OS image", func(t *testing.T) {
+		code, out := verify(t, good, good, true, "--compose-hash", good, "--os-image-hash", evil)
+		expectFail(t, code, out, "os-image-hash-pin")
+	})
+	t.Run("dev OS image", func(t *testing.T) {
+		edit = func(d map[string]any) { d["os_image_is_dev"] = true }
+		defer func() { edit = nil }()
+		code, out := verify(t, good, good, true, "--compose-hash", good, "--os-image-hash", testOSImage)
+		expectFail(t, code, out, "dstack-os-image-dev")
+	})
+	t.Run("TCB out of date", func(t *testing.T) {
+		edit = func(d map[string]any) { d["tcb_status"], d["advisory_ids"] = "OutOfDate", []string{"INTEL-SA-00837"} }
+		defer func() { edit = nil }()
+		pins := []string{"--compose-hash", good, "--os-image-hash", testOSImage}
+		code, out := verify(t, good, good, true, pins...)
+		expectFail(t, code, out, "dstack-tcb-status")
+		code, out = verify(t, good, good, true, append(pins, "--allow-tcb-status", "SWHardeningNeeded, OutOfDate")...)
+		if code != exitOK || !strings.Contains(out, "RESULT: VERIFIED\n") || !strings.Contains(out, "NOT UpToDate") || !strings.Contains(out, "INTEL-SA-00837") {
+			t.Fatalf("exit %d:\n%s", code, out)
+		}
+	})
 	t.Run("invalid quote", func(t *testing.T) {
 		code, out := verify(t, good, good, false, "--compose-hash", good)
 		expectFail(t, code, out, "dstack-verifier")

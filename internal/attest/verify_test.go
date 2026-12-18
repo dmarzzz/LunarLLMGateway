@@ -65,9 +65,29 @@ func TestVerifyOnionHappyPath(t *testing.T) {
 	opts := vecOpts(m)
 	opts.TLSSPKISHA256 = ""
 	opts.OnionPubkeySHA256 = vecOnion
+	opts.OnionHostPubkeySHA256 = vecOnion
 	res, err := Verify(context.Background(), ev, opts)
 	if err != nil || !res.Verified {
 		t.Fatalf("%v %+v", err, res)
+	}
+}
+
+// The evidence names the expected onion key, but the host it came from must
+// hold that key too: anyone can relay the genuine service's evidence.
+func TestVerifyOnionHost(t *testing.T) {
+	m := testMock(1)
+	for name, c := range map[string]struct{ host, status, failed string }{
+		"host is the onion":     {vecOnion, StatusMockVerified, ""},
+		"host is another onion": {strings.Repeat("45", 32), StatusFailed, "endpoint-key"},
+		"host is not an onion":  {"", StatusHostUnbound, ""},
+	} {
+		ev := mockEvidence(t, m, Binding{ManifestSHA256: vecManifest, OnionPubkeySHA256: vecOnion, Nonce: vecNonce})
+		opts := vecOpts(m)
+		opts.OnionPubkeySHA256, opts.OnionHostPubkeySHA256 = vecOnion, c.host
+		res, _ := Verify(context.Background(), ev, opts)
+		if res.Status != c.status || res.Verified != (c.status == StatusMockVerified) || failedNames(res) != c.failed {
+			t.Errorf("%s: %+v", name, res)
+		}
 	}
 }
 

@@ -139,6 +139,15 @@ func fakeVerifier(t *testing.T, valid bool, reportData func(att string) string) 
 // fakeVerifierCompose is fakeVerifier with a chosen quote compose hash.
 func fakeVerifierCompose(t *testing.T, valid bool, reportData func(att string) string, compose string) string {
 	t.Helper()
+	return fakeVerifierDetails(t, valid, reportData, compose, nil)
+}
+
+var testOSImage = strings.Repeat("05", 32)
+
+// fakeVerifierDetails lets edit change the details of a reply that is
+// otherwise that of an up-to-date platform with a production OS image.
+func fakeVerifierDetails(t *testing.T, valid bool, reportData func(att string) string, compose string, edit func(details, appInfo map[string]any)) string {
+	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost || r.URL.Path != "/verify" {
 			http.Error(w, "bad route", 404)
@@ -148,15 +157,23 @@ func fakeVerifierCompose(t *testing.T, valid bool, reportData func(att string) s
 			Attestation string `json:"attestation"`
 		}
 		json.NewDecoder(r.Body).Decode(&req)
-		json.NewEncoder(w).Encode(map[string]any{
-			"is_valid": valid,
-			"reason":   nil,
-			"details": map[string]any{
-				"quote_verified": valid,
-				"report_data":    reportData(req.Attestation),
-				"app_info":       map[string]string{"compose_hash": compose},
-			},
-		})
+		appInfo := map[string]any{"compose_hash": compose, "os_image_hash": testOSImage}
+		details := map[string]any{
+			"quote_verified":         valid,
+			"os_image_hash_verified": true,
+			"os_image_is_dev":        false,
+			"os_image_version":       "0.5.10",
+			"tee_variant":            "dstack-tdx",
+			"report_data":            reportData(req.Attestation),
+			"tcb_status":             "UpToDate",
+			"advisory_ids":           []string{},
+			"key_provider":           map[string]string{"name": "kms", "id": "00"},
+			"app_info":               appInfo,
+		}
+		if edit != nil {
+			edit(details, appInfo)
+		}
+		json.NewEncoder(w).Encode(map[string]any{"is_valid": valid, "reason": nil, "details": details})
 	}))
 	t.Cleanup(srv.Close)
 	return srv.URL
@@ -174,6 +191,7 @@ func TestDstackVerifierPasses(t *testing.T) {
 	opts := dstackOpts()
 	opts.VerifierURL = fakeVerifier(t, true, echoReportData)
 	opts.ComposeHash = composeHash(testAppCompose)
+	opts.OSImageHash = testOSImage
 	res, err := Verify(context.Background(), ev, opts)
 	if err != nil || !res.Verified || res.Status != StatusVerified || res.Mock {
 		t.Fatalf("%v %+v", err, res)
@@ -217,6 +235,7 @@ func TestDstackVerifierTamper(t *testing.T) {
 			opts := dstackOpts()
 			opts.VerifierURL = c.verifier(t)
 			opts.ComposeHash = composeHash(testAppCompose)
+			opts.OSImageHash = testOSImage
 			res, err := Verify(context.Background(), ev, opts)
 			if err == nil || res.Verified {
 				t.Fatalf("passed: %+v", res)
@@ -268,6 +287,7 @@ func TestDstackComposePin(t *testing.T) {
 			opts := dstackOpts()
 			opts.VerifierURL = fakeVerifierCompose(t, true, echoReportData, c.quoted)
 			opts.ComposeHash = c.pin
+			opts.OSImageHash = testOSImage
 			res, err := Verify(context.Background(), ev, opts)
 			if res.Status != c.status || res.Verified != (c.status == StatusVerified) || (err != nil) != (c.status == StatusFailed) {
 				t.Fatalf("want %s: err %v, %+v", c.status, err, res)
@@ -277,6 +297,91 @@ func TestDstackComposePin(t *testing.T) {
 			}
 			if c.status == StatusCodeUnpinned && !strings.Contains(strings.Join(res.ManualSteps, "\n"), c.quoted) {
 				t.Fatalf("quote compose hash not shown: %q", res.ManualSteps)
+			}
+		})
+	}
+}
+
+// is_valid=true says nothing about the TCB status or the OS image: the
+// published compose hash on a dev or custom image, or on a platform with open
+// advisories, must not be VERIFIED.
+func TestDstackPlatformPolicy(t *testing.T) {
+	set := func(k string, v any) func(d, a map[string]any) {
+		return func(d, a map[string]any) { d[k] = v }
+	}
+	outOfDate := func(d, a map[string]any) {
+		d["tcb_status"], d["advisory_ids"] = "OutOfDate", []string{"INTEL-SA-00837", "INTEL-SA-00960"}
+	}
+	osHash := func(v string) func(d, a map[string]any) {
+		return func(d, a map[string]any) { a["os_image_hash"] = v }
+	}
+	evil := strings.Repeat("e", 64)
+	cases := map[string]struct {
+		edit   func(d, a map[string]any)
+		pin    string
+		allow  []string
+		status string
+		failed string
+	}{
+		"production image, pinned":            {pin: testOSImage, status: StatusVerified},
+		"production image, unpinned":          {status: StatusCodeUnpinned},
+		"dev image, unpinned":                 {edit: set("os_image_is_dev", true), status: StatusFailed, failed: "dstack-os-image-dev"},
+		"dev image, pinned":                   {edit: set("os_image_is_dev", true), pin: testOSImage, status: StatusFailed, failed: "dstack-os-image-dev"},
+		"unknown if dev, pinned":              {edit: set("os_image_is_dev", nil), pin: testOSImage, status: StatusVerified},
+		"unknown if dev, unpinned":            {edit: set("os_image_is_dev", nil), status: StatusCodeUnpinned},
+		"custom image":                        {edit: osHash(evil), pin: testOSImage, status: StatusFailed, failed: "os-image-hash-pin"},
+		"image hash missing":                  {edit: osHash(""), pin: testOSImage, status: StatusFailed, failed: "dstack-os-image-hash"},
+		"image hash missing, unpinned":        {edit: osHash(""), status: StatusFailed, failed: "dstack-os-image-hash"},
+		"image hash not bound to the quote":   {edit: set("os_image_hash_verified", false), pin: testOSImage, status: StatusFailed, failed: "dstack-os-image-hash"},
+		"malformed pin":                       {pin: "abcd", status: StatusFailed, failed: "os-image-hash-pin"},
+		"TCB out of date":                     {edit: outOfDate, pin: testOSImage, status: StatusFailed, failed: "dstack-tcb-status"},
+		"TCB out of date, unpinned":           {edit: outOfDate, status: StatusFailed, failed: "dstack-tcb-status"},
+		"TCB out of date, allowed":            {edit: outOfDate, pin: testOSImage, allow: []string{"OutOfDate"}, status: StatusVerified},
+		"TCB out of date, other one allowed":  {edit: outOfDate, pin: testOSImage, allow: []string{"SWHardeningNeeded"}, status: StatusFailed, failed: "dstack-tcb-status"},
+		"TCB status null":                     {edit: set("tcb_status", nil), pin: testOSImage, status: StatusFailed, failed: "dstack-tcb-status"},
+		"TCB status null, empty one allowed":  {edit: set("tcb_status", nil), pin: testOSImage, allow: []string{""}, status: StatusFailed, failed: "dstack-tcb-status"},
+		"local key provider is only reported": {edit: set("key_provider", map[string]string{"name": "local"}), pin: testOSImage, status: StatusVerified},
+		"the reviewer's reply": {edit: func(d, a map[string]any) {
+			outOfDate(d, a)
+			d["os_image_is_dev"], d["key_provider"], a["os_image_hash"] = true, map[string]string{"name": "local"}, evil
+		}, status: StatusFailed, failed: "dstack-tcb-status,dstack-os-image-dev"},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			sock, _ := fakeDstack(t, true)
+			ev := dstackEvidence(t, &DstackBackend{SockPath: sock}, vecBinding())
+			opts := dstackOpts()
+			opts.VerifierURL = fakeVerifierDetails(t, true, echoReportData, composeHash(testAppCompose), c.edit)
+			opts.ComposeHash = composeHash(testAppCompose)
+			opts.OSImageHash, opts.AllowTCBStatus = c.pin, c.allow
+			res, err := Verify(context.Background(), ev, opts)
+			if res.Status != c.status || res.Verified != (c.status == StatusVerified) || (err != nil) != (c.status == StatusFailed) {
+				t.Fatalf("want %s: err %v, %+v", c.status, err, res)
+			}
+			if got := failedNames(res); got != c.failed {
+				t.Fatalf("failed checks %q, want %q", got, c.failed)
+			}
+			if c.failed == "os-image-hash-pin" && c.pin == "abcd" {
+				return // refused before the verifier is asked
+			}
+			var shown string
+			for _, ch := range res.Checks {
+				shown += ch.Detail + "\n"
+			}
+			wants := []string{"tcb_status"}
+			if strings.HasPrefix(name, "TCB out of date") {
+				wants = []string{"OutOfDate", "INTEL-SA-00837", "INTEL-SA-00960"}
+			}
+			for _, want := range wants {
+				if !strings.Contains(shown, want) {
+					t.Errorf("%q not shown:\n%s", want, shown)
+				}
+			}
+			if notes := strings.Join(res.Notes, "\n"); !strings.Contains(notes, "key_provider") {
+				t.Errorf("key provider not shown: %q", notes)
+			}
+			if c.status == StatusCodeUnpinned && !strings.Contains(strings.Join(res.ManualSteps, "\n"), testOSImage) {
+				t.Errorf("OS image hash not shown: %q", res.ManualSteps)
 			}
 		})
 	}
@@ -293,6 +398,15 @@ func TestDstackComposePinWithoutVerifier(t *testing.T) {
 	opts.ComposeHash = strings.Repeat("e", 64)
 	if res, err := Verify(context.Background(), ev, opts); err == nil || failedNames(res) != "compose-hash-pin" {
 		t.Fatalf("wrong claim: %v %+v", err, res)
+	}
+}
+
+func TestMockRejectsOSImagePin(t *testing.T) {
+	m := testMock(1)
+	opts := vecOpts(m)
+	opts.OSImageHash = testOSImage
+	if res, err := Verify(context.Background(), mockEvidence(t, m, vecBinding()), opts); err == nil || res.Verified || failedNames(res) != "os-image-hash-pin" {
+		t.Fatalf("%v %+v", err, res)
 	}
 }
 
@@ -341,7 +455,8 @@ func TestDstackManualSteps(t *testing.T) {
 		t.Fatalf("result %+v", res)
 	}
 	all := strings.Join(res.ManualSteps, "\n")
-	for _, want := range []string{composeHash(testAppCompose), ev.Dstack.ReportData64, "cloud-api.phala.com", "dcap-qvl", "compose-hash", "@sha256", "allowedComposeHashes"} {
+	for _, want := range []string{composeHash(testAppCompose), ev.Dstack.ReportData64, "cloud-api.phala.com", "dcap-qvl", "compose-hash", "@sha256", "allowedComposeHashes",
+		"tcb_status == UpToDate", "advisory_ids", "details.os_image_hash_verified=true", "details.app_info.os_image_hash", "details.os_image_is_dev", "--os-image-hash"} {
 		if !strings.Contains(all, want) {
 			t.Errorf("manual steps lack %q:\n%s", want, all)
 		}

@@ -11,8 +11,11 @@
 package attest
 
 import (
+	"bytes"
 	"crypto/sha256"
+	"crypto/sha3"
 	"crypto/x509"
+	"encoding/base32"
 	"encoding/hex"
 	"encoding/pem"
 	"errors"
@@ -285,4 +288,56 @@ func ReadOnionPubkeyFile(path string) ([]byte, error) {
 	default:
 		return nil, fmt.Errorf("%s: want 32 raw bytes or a 64-byte Tor hs_ed25519_public_key file, got %d bytes", path, len(data))
 	}
+}
+
+const (
+	onionVersion = 3
+	// onionLabelLen is the base32 length of pubkey(32) | checksum(2) | version(1).
+	onionLabelLen = 56
+)
+
+var onionBase32 = base32.NewEncoding("abcdefghijklmnopqrstuvwxyz234567").WithPadding(base32.NoPadding)
+
+func onionChecksum(pub []byte) []byte {
+	h := sha3.New256()
+	h.Write([]byte(".onion checksum"))
+	h.Write(pub)
+	h.Write([]byte{onionVersion})
+	return h.Sum(nil)[:2]
+}
+
+// OnionAddress is the v3 .onion address of a raw ed25519 onion service public
+// key (Tor rend-spec-v3, "Encoding onion addresses").
+func OnionAddress(pub []byte) (string, error) {
+	if len(pub) != 32 {
+		return "", fmt.Errorf("onion pubkey: %d bytes, want 32", len(pub))
+	}
+	raw := append(append(append([]byte{}, pub...), onionChecksum(pub)...), onionVersion)
+	return onionBase32.EncodeToString(raw) + ".onion", nil
+}
+
+// IsOnionHost reports whether host (without a port) is under .onion.
+func IsOnionHost(host string) bool {
+	return strings.HasSuffix(strings.ToLower(strings.TrimSuffix(host, ".")), ".onion")
+}
+
+// OnionPubkeyFromHost decodes the service public key out of a v3 .onion host
+// name. Subdomains are ignored, as Tor does.
+func OnionPubkeyFromHost(host string) ([]byte, error) {
+	if !IsOnionHost(host) {
+		return nil, fmt.Errorf("%q is not a .onion host", host)
+	}
+	label := strings.TrimSuffix(strings.ToLower(strings.TrimSuffix(host, ".")), ".onion")
+	label = label[strings.LastIndexByte(label, '.')+1:]
+	if len(label) != onionLabelLen {
+		return nil, fmt.Errorf("%q is not a v3 .onion address: %d characters, want %d", host, len(label), onionLabelLen)
+	}
+	raw, err := onionBase32.DecodeString(label)
+	if err != nil || len(raw) != 35 {
+		return nil, fmt.Errorf("%q is not a v3 .onion address: bad base32", host)
+	}
+	if raw[34] != onionVersion || !bytes.Equal(raw[32:34], onionChecksum(raw[:32])) {
+		return nil, fmt.Errorf("%q is not a v3 .onion address: bad version or checksum", host)
+	}
+	return raw[:32], nil
 }

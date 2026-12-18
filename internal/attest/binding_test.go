@@ -205,3 +205,32 @@ func testCert(t *testing.T) ([]byte, *x509.Certificate) {
 	}
 	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), cert
 }
+
+func TestOnionAddress(t *testing.T) {
+	// The Tor Project's own v3 address, an independent vector for the
+	// checksum and the base32 alphabet.
+	const tor = "2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion"
+	pub, err := OnionPubkeyFromHost(tor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := OnionAddress(pub); err != nil || got != tor {
+		t.Fatalf("round trip %q, %v", got, err)
+	}
+	for _, same := range []string{strings.ToUpper(tor), tor + ".", "www." + tor} {
+		if got, err := OnionPubkeyFromHost(same); err != nil || string(got) != string(pub) {
+			t.Errorf("%q: %x, %v", same, got, err)
+		}
+	}
+	for _, bad := range []string{
+		"", ".onion", "example.com", tor + ".example.com", "2gzyxa5ihm7nsggf.onion",
+		"3" + tor[1:], strings.Replace(tor, "wid.onion", "wia.onion", 1), "1" + tor[1:],
+	} {
+		if _, err := OnionPubkeyFromHost(bad); err == nil {
+			t.Errorf("%q accepted", bad)
+		}
+	}
+	if _, err := OnionAddress(pub[:31]); err == nil {
+		t.Error("short key accepted")
+	}
+}
