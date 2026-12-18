@@ -9,7 +9,8 @@ there.
 
 - `OB_NOSYNC=1` skips the copy. Use it when you only look or restart.
 - The copy replaces the tree on the box with yours, except `run/` and build
-  output. Do not run it from an old checkout.
+  output. Do not run it from an old checkout, or from one where
+  `third_party/zkapi` is empty: that deletes the fork's source on the box.
 - `OB_HOST` and `OB_DEST` select another host or directory.
 
 All state is in `~/LunarLLMGateway/run/` on the box. Nothing needs sudo.
@@ -29,11 +30,19 @@ scripts itself.
 
 Once, on a new box, install the tools in [BUILD.md](BUILD.md#box-toolchain).
 Tor must be at `/usr/sbin/tor`, and Ollama must serve `qwen2.5:7b` on
-127.0.0.1:11434. Then:
+127.0.0.1:11434. On your Mac, get this repository and the fork, which is a
+submodule:
 
 ```sh
+git clone https://github.com/dmarzzz/LunarLLMGateway.git
+cd LunarLLMGateway
 git submodule update --init third_party/zkapi
-scripts/ob 'bash scripts/onion-up.sh'
+```
+
+Then start. The `test` stops you if the fork is missing:
+
+```sh
+test -f third_party/zkapi/Cargo.toml && scripts/ob 'bash scripts/onion-up.sh'
 ```
 
 `onion-up.sh` builds the fork, starts the chain and the stack, publishes three
@@ -99,22 +108,19 @@ OB_NOSYNC=1 scripts/ob 'bash scripts/onion-up.sh'
 
 ## Give someone access
 
-A user needs the manifest, the CA and the mock key. While the two repositories
-are not on GitHub, they also need the source:
+A user needs the manifest, the CA and the mock key. They get the source from
+GitHub themselves.
 
 ```sh
 mkdir -p run/share
 scp orbital-one:LunarLLMGateway/run/deploy/lunar-onion.json run/share/
 scp orbital-one:LunarLLMGateway/run/ca/ca.crt run/share/
 scp orbital-one:LunarLLMGateway/run/onion/mock-pubkey run/share/
-git -C third_party/zkapi bundle create "$PWD/run/share/zkapi-lunar.bundle" lunar
-git bundle create run/share/gateway.bundle HEAD
 ```
 
-Send the five files over a channel that the user trusts, with a link to
-[USING.md](USING.md). They hold no secrets, but the bundles hold the git history
-of both repositories. Never send anything else from `run/ca` or `run/onion`: the
-private keys are next to these files.
+Send the three files over a channel that the user trusts, with a link to
+[USING.md](USING.md). They hold no secrets. Never send anything else from
+`run/ca` or `run/onion`: the private keys are next to these files.
 
 ### Fund a user
 
@@ -275,8 +281,16 @@ commits.
    scripts/ob 'bash scripts/onion-up.sh'
    ```
 
-6. [Send users](#give-someone-access) the new source if `zkapi-clientd`, the
-   wallet or the proving setup changed.
+6. Publish the fork first, then this repository. In the other order, a fresh
+   clone cannot fetch the submodule:
+
+   ```sh
+   git -C third_party/zkapi push origin lunar
+   git push origin HEAD
+   ```
+
+7. If `zkapi-clientd`, the wallet or the proving setup changed, tell users to
+   pull branch `lunar` and [build the client](USING.md#1-build-the-client) again.
 
 `run/bin/VERSIONS.txt` and `zkapi-clientd version` name commit `cb8c379`, not
 yours, and the build warns that the fork tree differs. Both are expected:

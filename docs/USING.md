@@ -13,6 +13,9 @@ protection.
   names, and we use that slot for our test chain. Never send real ETH to the
   address they show.
 - **The prototype has no TEE.** The operator can read your prompts.
+- **With few users, payments are not anonymous.** The operator can often work out
+  which requests are yours. See
+  [who sees what](../README.md#who-sees-what).
 
 ## What you need
 
@@ -28,7 +31,6 @@ protection.
 | `lunar-onion.json` | the manifest: vault address, onion addresses, keys |
 | `ca.crt` | the CA that signed the gateway's certificate |
 | `mock-pubkey` | the key that signs the mock attestation |
-| `zkapi-lunar.bundle`, `gateway.bundle` | the source, while it is not on GitHub |
 
 Get them over a channel you trust. Whoever can change them can send you to
 another gateway. Put them in `~/lunar/gateway`:
@@ -44,17 +46,10 @@ ls gateway
 You need our build of `zkapi-clientd` and of its wallet, `zkapi-walletd`. The
 stock ones know only Open Anonymity's own networks.
 
-The source is branch `lunar` of `dmarzzz/zkapi`. On 2026-12-18 that branch was
-not on GitHub yet, so clone the operator's bundle:
+The source is branch `lunar` of `dmarzzz/zkapi`:
 
 ```sh
 cd ~/lunar
-git clone --branch lunar gateway/zkapi-lunar.bundle zkapi
-```
-
-Once the branch is published, this does the same:
-
-```sh
 git clone --branch lunar https://github.com/dmarzzz/zkapi.git
 ```
 
@@ -85,7 +80,7 @@ sign a fresh random number together with its manifest and its onion key.
 
 ```sh
 cd ~/lunar
-git clone gateway/gateway.bundle LunarLLMGateway
+git clone https://github.com/dmarzzz/LunarLLMGateway.git
 cd LunarLLMGateway
 go build -o ~/lunar/bin/lunar-verify ./cmd/lunar-verify
 ```
@@ -252,8 +247,13 @@ lunar_withdraw --resume
 - The address you funded pays the network fee. If the quote asks for more ETH
   there, the operator can send it as before.
 - **A withdrawal is public.** That same address signs it, so anyone who reads the
-  chain can connect your deposit with your destination. Your requests stay
-  unconnected to both.
+  chain can connect your deposit with your destination.
+- **A withdrawal can connect your requests to you.** The payment proofs do not
+  name your deposit, but deposit minus payout is exactly what you spent. With few
+  users, the operator can match that total, or the time you deposit and withdraw,
+  to the requests in its logs. If you are the only depositor, it knows without
+  matching. Since you always withdraw everything, you cannot hide the total.
+  Waiting before you withdraw blurs only the timing.
 - Our tests withdraw on the box itself. Over Tor this is the same command, but we
   have not tested it.
 

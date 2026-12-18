@@ -60,14 +60,20 @@ seconds and the next two 11 and 30 seconds. Four short requests cost 7 gwei, or
 |---|---|---|
 | the user's own machine | everything. lunarproxy prints the start of every prompt | |
 | the user's network provider | that they use Tor | the gateway, prompts |
-| the operator, prototype | **prompts and answers, if they look**: they control the machine. Also time, model, size and cost of each request, and which requests share a key | which deposit paid; the user's IP address, when they come over Tor |
+| the operator, prototype | **prompts and answers, if they look**: they control the machine. Also time, model, size and cost of each request, and which requests share a key | which deposit paid, unless the amount, the timing or a small number of users gives it away (below); the user's IP address, when they come over Tor |
 | the operator, on Phala (planned) | time, model, size and cost | prompts and answers, if everything in the next table holds |
 | anyone who reads the chain | the deposit, and the withdrawal with its amount and destination | what was asked |
 
-Payments are private only among the people who use the same vault. If there is
-one depositor, the operator knows that every request is theirs. A withdrawal also
-gives something away: deposit minus payout is what that user spent in total, and
-the operator can compare it with the costs it has logged.
+The payment proof does not name the deposit, but that hides a user only among the
+people who use the same vault. If there is one depositor, the operator knows that
+every request is theirs. With few, two things can still connect requests to a
+deposit and to the address it is withdrawn to:
+
+- **The amount.** Deposit minus payout is on the chain, and it is exactly what
+  that user spent. The operator can look for logged requests whose costs add up
+  to it.
+- **The timing.** Requests that start soon after a deposit and stop just before a
+  withdrawal probably belong to it.
 
 ### What users trust
 
@@ -116,12 +122,13 @@ Phala.
 ## Quickstart
 
 - **Use it:** [docs/USING.md](docs/USING.md)
-- **Run it:** [docs/OPERATING.md](docs/OPERATING.md). In short, from this
-  directory:
+- **Run it:** [docs/OPERATING.md](docs/OPERATING.md). In short:
 
   ```sh
+  git clone https://github.com/dmarzzz/LunarLLMGateway.git
+  cd LunarLLMGateway
   git submodule update --init third_party/zkapi
-  scripts/ob 'bash scripts/onion-up.sh'
+  test -f third_party/zkapi/Cargo.toml && scripts/ob 'bash scripts/onion-up.sh'
   OB_NOSYNC=1 scripts/ob 'bash scripts/stack-status.sh'
   ```
 
