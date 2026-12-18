@@ -85,8 +85,9 @@ withdrawing what is left.
   request, so a key cannot spend past its cap, even with many streams at once.
 - **Short-lived keys.** Each paid session gets a key that expires after 5 minutes.
   Keys are stored only as hashes.
-- **No prompts in the logs.** The end-to-end test plants a marker in its prompts
-  and fails if any file on the operator's side contains it.
+- **No prompts in the gateway's files.** The end-to-end test plants a marker in its
+  prompts and fails if any file the gateway writes contains it. Your model server
+  keeps its own logs, which the test does not check.
 - **Tor, built in.** The gateway publishes its own onion services. It needs no open
   port and no domain.
 - **Proof of what runs.** `lunar-verify` checks a TEE's signed evidence against the
