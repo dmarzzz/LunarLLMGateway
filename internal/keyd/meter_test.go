@@ -162,6 +162,37 @@ func TestLimit402WhenWorstCaseExceeds(t *testing.T) {
 	}
 }
 
+func TestLimit402WhenAskedMaxTokensExceeds(t *testing.T) {
+	h := newHarness(t, nil)
+	// The forwarded cap (default_max_tokens) fits the limit, but the
+	// max_tokens the client asked for does not: 402, as OpenRouter.
+	key, hash := h.createKey(0.01, testExpiry)
+	body := chatBody(testModel, "hi", false)
+	body["max_tokens"] = 100_000_000
+	status, out := h.do("POST", "/v1/chat/completions", key, body)
+	if status != http.StatusPaymentRequired {
+		t.Fatalf("status %d, want 402", status)
+	}
+	assertError(t, out, http.StatusPaymentRequired)
+	if len(h.up.recorded()) != 0 {
+		t.Fatal("upstream called despite 402")
+	}
+	if u, r, _ := h.usageNano(hash); u != 0 || r != 0 {
+		t.Fatalf("402 left usage %d reserved %d", u, r)
+	}
+	// max_completion_tokens counts too; a coverable ask is still clamped.
+	delete(body, "max_tokens")
+	body["max_completion_tokens"] = 100_000_000
+	if status, _ := h.do("POST", "/v1/chat/completions", key, body); status != http.StatusPaymentRequired {
+		t.Fatalf("max_completion_tokens: %d, want 402", status)
+	}
+	delete(body, "max_completion_tokens")
+	body["max_tokens"] = 1000
+	if status, _ := h.do("POST", "/v1/chat/completions", key, body); status != http.StatusOK {
+		t.Fatalf("coverable max_tokens: %d", status)
+	}
+}
+
 func TestDisabledKeyAfterPatchRejected(t *testing.T) {
 	h := newHarness(t, nil)
 	key, hash := h.createKey(1, testExpiry)

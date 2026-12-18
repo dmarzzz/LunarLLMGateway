@@ -95,13 +95,19 @@ func usd(nano int64) float64 { return float64(nano) / nanoPerUSD }
 // re-checks the key under the store lock, so a key disabled, deleted or
 // expired since authentication is refused.
 func (s *Store) reserve(hash string, worst int64, now time.Time) error {
+	return s.reserveCovering(hash, worst, worst, now)
+}
+
+// reserveCovering is reserve that also refuses unless the remaining limit
+// covers need (>= worst), the cost of what the client asked for.
+func (s *Store) reserveCovering(hash string, worst, need int64, now time.Time) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	k := s.keys[hash]
 	if k == nil || !k.usable(now) {
 		return errUnauthorized
 	}
-	if worst < 0 || worst > k.LimitNano-k.UsageNano-k.ReservedNano {
+	if worst < 0 || max(worst, need) > k.LimitNano-k.UsageNano-k.ReservedNano {
 		return errLimit
 	}
 	k.ReservedNano += worst

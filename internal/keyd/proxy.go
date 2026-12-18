@@ -27,6 +27,7 @@ type chatRequest struct {
 	model     string
 	stream    bool
 	capTokens int64
+	asked     int64  // the client's largest max_tokens / max_completion_tokens (0: none)
 	body      []byte // rewritten body forwarded upstream
 }
 
@@ -70,6 +71,9 @@ func (s *Server) parseChatRequest(raw []byte) (*chatRequest, error) {
 		requested = append(requested, n)
 	}
 	cr := &chatRequest{model: model, capTokens: capTokens(requested, s.cfg.DefaultMaxTokens)}
+	for _, n := range requested {
+		cr.asked = max(cr.asked, n)
+	}
 	switch v := req["stream"].(type) {
 	case nil:
 	case bool:
@@ -144,7 +148,11 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	}
 	rt := s.rates[cr.model]
 	worst := rt.worstCase(len(raw), cr.capTokens)
-	switch err := s.store.reserve(hash, worst, s.now()); {
+	// As OpenRouter does, a max_tokens the key's remaining limit cannot
+	// cover is refused (402), not silently truncated: default_max_tokens only
+	// bounds what is forwarded and reserved.
+	need := rt.worstCase(len(raw), cr.asked)
+	switch err := s.store.reserveCovering(hash, worst, need, s.now()); {
 	case errors.Is(err, errLimit):
 		s.reject(w, route, prefix, http.StatusPaymentRequired, "key spending limit would be exceeded; lower max_tokens or use a key with more remaining limit")
 		return
