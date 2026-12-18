@@ -24,7 +24,8 @@ All state is in `~/LunarLLMGateway/run/` on the box. Nothing needs sudo.
 
 Paid requests work for one of the two at a time. **For users, run onion, and
 then use only `onion-up.sh` to start, restart or repair.** It calls the other
-scripts itself.
+scripts itself. On orbital-one it runs as [services](#run-as-services), which do
+this for you.
 
 ## Start
 
@@ -67,6 +68,57 @@ scripts/ob 'bash scripts/stack-up.sh'
 **`chain-up.sh --fresh` deletes the chain and deploys a new vault. Every user's
 balance is gone.** `scripts/e2e.sh` does the same.
 
+## Run as services
+
+Two systemd user units keep the onion way running, also after a crash or a
+reboot (the box needs `loginctl enable-linger` once):
+
+| unit | what it keeps running |
+|---|---|
+| `lunargw-stack.service` | the chain and the operator stack |
+| `lunargw-onion.service` | our Tor, the onion edge, and serverd on the onion address |
+
+Install or update them. This takes over from an `onion-up.sh` that you started by
+hand, and returns when the onions answer over Tor:
+
+```sh
+scripts/ob 'install -Dm644 -t ~/.config/systemd/user deploy/local/systemd/*.service && systemctl --user daemon-reload && systemctl --user enable --now lunargw-stack.service lunargw-onion.service'
+```
+
+```sh
+OB_NOSYNC=1 scripts/ob 'systemctl --user is-active lunargw-stack.service lunargw-onion.service'
+OB_NOSYNC=1 scripts/ob 'journalctl --user -u lunargw-stack.service -u lunargw-onion.service -n 50 --no-pager'
+```
+
+While they run, **do not run the `-up.sh` and `-down.sh` scripts by hand**: the
+services repair what you stop. Where this guide says `bash scripts/onion-up.sh`,
+run this instead. It restarts both units and builds what changed:
+
+```sh
+scripts/ob 'systemctl --user restart lunargw-stack.service lunargw-onion.service'
+```
+
+For a block that also uses a `-down.sh` script or `--fresh`, stop the services
+first, run the block, and start them again. To stop them, also at the next boot:
+
+```sh
+OB_NOSYNC=1 scripts/ob 'systemctl --user disable --now lunargw-onion.service lunargw-stack.service'
+```
+
+The onion addresses stay the same through all of this; their keys are in
+`run/onion/hs-*`. The services never replace the vault. If the chain does not
+come back from its state file, `lunargw-stack.service` fails and tries again
+instead.
+
+A repair leaves our Tor running, but a restart of either unit restarts it.
+Someone who used the gateway shortly before then still has its old Tor entry
+points. Their connections can time out for some minutes; after our restarts it
+took one client 4 minutes and another more than 12. Restarting their own Tor
+fixes it at once. So restart only when you need to.
+
+A repair builds from the tree on the box. So a change that you copied there with
+`scripts/ob` can go live at the next repair, not only at a restart.
+
 ## Status
 
 ```sh
@@ -85,7 +137,8 @@ with an old, higher balance. Do not accept deposits while it is down.
 
 ## Stop
 
-In this order:
+If you [run the services](#run-as-services), stop those instead. Otherwise, in
+this order:
 
 ```sh
 OB_NOSYNC=1 scripts/ob 'bash scripts/onion-down.sh'
@@ -100,7 +153,8 @@ processes that they started. State, keys and onion addresses stay.
 To stop one service, name it, for example
 `OB_NOSYNC=1 scripts/ob 'bash scripts/stack-down.sh keyd'`.
 
-**After a crash or a reboot**, start again with the command you use normally:
+**After a crash or a reboot**, the services start by themselves. Without them,
+start again with the command you use normally:
 
 ```sh
 OB_NOSYNC=1 scripts/ob 'bash scripts/onion-up.sh'
@@ -309,6 +363,7 @@ Linux: it resets the fork's branch to `ZKAPI_SHA`.
 |---|---|---|
 | `scripts/ob 'bash scripts/check.sh'` | gofmt, vet and Go tests | nothing |
 | `scripts/ob 'bash scripts/e2e-tor.sh'` | deposit and chat over Tor, then a crash of serverd | needs `onion-up.sh` first. About 25 minutes; interrupts users for a moment |
+| `scripts/ob 'bash scripts/e2e-tor.sh --against-running'` | the same against the running services, which must recover from the crash themselves | the same. Run it while nobody else pays, or their payments are counted too |
 | `scripts/ob 'bash scripts/e2e.sh'` | deposit, chat, settlement and withdrawal on the box | **deletes the chain and all balances.** Run `onion-up.sh` afterwards |
 
 ## If something fails

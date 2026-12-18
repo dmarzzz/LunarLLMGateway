@@ -1,0 +1,22 @@
+# The gateway's chain and operator stack (docs/OPERATING.md "Run as services").
+[Unit]
+Description=LunarLLMGateway: chain and operator stack (pretend TEE)
+
+[Service]
+Type=notify
+NotifyAccess=all
+Environment=PATH=%h/.local/opt/node24/bin:%h/.foundry/bin:%h/.cargo/bin:/usr/local/go/bin:%h/.bun/bin:%h/go/bin:/usr/local/bin:/usr/bin:/bin
+WorkingDirectory=%h/LunarLLMGateway
+ExecStart=/usr/bin/bash %h/LunarLLMGateway/scripts/supervise.sh stack
+Restart=on-failure
+RestartSec=15
+# A cold build of the fork is part of the first start.
+TimeoutStartSec=3600
+# TERM goes to the supervisor alone, which stops the services in order (anvil
+# writes its state on exit); whatever is left after it is killed.
+KillMode=mixed
+TimeoutStopSec=180
+OOMPolicy=continue
+
+[Install]
+WantedBy=default.target

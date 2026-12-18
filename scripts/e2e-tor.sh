@@ -12,7 +12,11 @@
 # Ports: 18740 (lunarproxy), 18741 (clientd), 18742 (walletd). SOCKS: the box's
 # system Tor (127.0.0.1:9050), else ours (18756); E2E_TOR_SOCKS overrides it.
 # The onion stack is left running; the client processes are stopped.
-# Runs on orbital-one only: scripts/ob 'bash scripts/e2e-tor.sh'.
+# --against-running: test the live systemd services (docs/OPERATING.md "Run as
+# services") on their published onions. Nothing is started here, and after the
+# kill the services have to bring serverd back by themselves. Run it while
+# nobody else pays: leases that others open meanwhile count as this run's.
+# Runs on orbital-one only: scripts/ob 'bash scripts/e2e-tor.sh [--against-running]'.
 set -euo pipefail
 umask 077
 
@@ -38,10 +42,12 @@ LP_LISTEN=127.0.0.1:$LP_PORT
 ZK_PORT=18741
 WALLET_PORT=18742
 
+against_running=
 case "${1:-}" in
   '') ;;
-  -h|--help) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
-  *) echo "usage: e2e-tor.sh" >&2; exit 2 ;;
+  --against-running) against_running=1 ;;
+  -h|--help) sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+  *) echo "usage: e2e-tor.sh [--against-running]" >&2; exit 2 ;;
 esac
 if [ "$(uname -s)" != Linux ]; then
   echo "e2e-tor.sh runs on orbital-one only (scripts/ob 'bash scripts/e2e-tor.sh')" >&2
@@ -103,7 +109,19 @@ host_services() {
 }
 HOST_BEFORE=$(host_services)
 
-# (1) The onion stack, as onion-up.sh left it.
+# (1) The onion stack, as onion-up.sh or the services left it.
+UNITS=(lunargw-stack.service lunargw-onion.service)
+unit_active() { systemctl --user is-active --quiet "$1"; }
+if [ -n "$against_running" ]; then
+  for u in "${UNITS[@]}"; do
+    unit_active "$u" || stop services "$u is not active"
+  done
+  pass services "${UNITS[*]} active"
+else
+  for u in "${UNITS[@]}"; do
+    ! unit_active "$u" || stop services "$u is active and would fight onion-up.sh: use --against-running"
+  done
+fi
 for c in "${ONION_COMPONENTS[@]}" "${STACK_COMPONENTS[@]}"; do
   our_pid "$c" >/dev/null || stop onion-stack "$c is not running: run scripts/onion-up.sh"
 done
@@ -468,16 +486,31 @@ if out=$(python3 "$CLIENT" keyd-usage --snapshot "$RESULTS/keyd_watch.json" --se
 else
   stop keyd-usage "$(cat "$RESULTS/keyd-usage.err")"
 fi
-# serverd dies with this run's leases open, and only onion-up.sh is run again:
-# it must come back, and the exact settlement below must still hold.
+# serverd dies with this run's leases open, and only onion-up.sh is run again
+# (by the onion service when testing the live services): it must come back, and
+# the exact settlement below must still hold.
+serverd_back() { # a new serverd answers on the onion base, and the units stayed up
+  local pid
+  pid=$(our_pid serverd) && [ "$pid" != "$serverd_pid" ] \
+    && [ "$(serverd_base)" = "https://$H_KEYD" ] \
+    && curl -fsS -m 5 -o /dev/null "http://127.0.0.1:$SERVERD_PORT/health" 2>/dev/null \
+    && unit_active "${UNITS[0]}" && unit_active "${UNITS[1]}"
+}
 read -r open_leases _ < <(foreign_leases "$LOOPBACK_KEYD_BASE")
 if [ "$open_leases" = 0 ]; then
   fail restart "no onion lease is open, so a restart would show nothing"
 else
   serverd_pid=$(our_pid serverd)
   kill -KILL "$serverd_pid"
-  e2e_log "killed serverd ($serverd_pid) with $open_leases onion lease(s) open; running onion-up.sh"
-  if bash "$ROOT/scripts/onion-up.sh" > "$RESULTS/restart.log" 2>&1; then
+  e2e_log "killed serverd ($serverd_pid) with $open_leases onion lease(s) open"
+  if [ -n "$against_running" ]; then
+    t=$SECONDS
+    if wait_for 420 serverd_back && wait_onions 300 "$SOCKS"; then
+      pass restart "serverd killed with $open_leases lease(s) open; the services brought it back on the onion base in $((SECONDS - t))s"
+    else
+      stop restart "the services did not recover (journalctl --user -u ${UNITS[1]})"
+    fi
+  elif bash "$ROOT/scripts/onion-up.sh" > "$RESULTS/restart.log" 2>&1; then
     pass restart "serverd killed with $open_leases lease(s) open; onion-up.sh brought it back on the onion base"
   else
     tail -n 20 "$RESULTS/restart.log" >&2

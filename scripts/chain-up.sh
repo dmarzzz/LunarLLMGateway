@@ -12,6 +12,8 @@
 #     run/deploy/trusted.json for serverd, the indexer and the challenger.
 # Idempotent: without --fresh an existing valid deployment is reused (anvil is
 # restarted from its state file when it is down) and nothing is rewritten.
+# CHAIN_UP_KEEP=1 (scripts/supervise.sh) fails rather than replace a deployment
+# that does not answer.
 # Runs on orbital-one only: scripts/ob 'bash scripts/chain-up.sh [--fresh]'.
 set -euo pipefail
 umask 077
@@ -32,7 +34,7 @@ fresh=0
 for arg in "$@"; do
   case "$arg" in
     --fresh) fresh=1 ;;
-    -h|--help) sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "usage: chain-up.sh [--fresh]" >&2; exit 2 ;;
   esac
 done
@@ -126,6 +128,9 @@ if [ "$fresh" = 0 ]; then
       summary
       exit 0
     fi
+  fi
+  if [ -n "${CHAIN_UP_KEEP:-}" ] && [ -s "$DEPLOY/lunar.json" ]; then
+    die "the deployment in run/deploy does not answer; not replacing it (CHAIN_UP_KEEP)"
   fi
   log "no valid deployment; deploying a new one"
 fi

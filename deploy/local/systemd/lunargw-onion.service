@@ -1,0 +1,23 @@
+# The gateway's own Tor and its onion side (docs/OPERATING.md "Run as
+# services"). Stops and restarts with the stack. The system Tor is not touched.
+[Unit]
+Description=LunarLLMGateway: Tor onion services
+Wants=lunargw-stack.service
+After=lunargw-stack.service
+PartOf=lunargw-stack.service
+
+[Service]
+Type=notify
+NotifyAccess=all
+Environment=PATH=%h/.local/opt/node24/bin:%h/.foundry/bin:%h/.cargo/bin:/usr/local/go/bin:%h/.bun/bin:%h/go/bin:/usr/local/bin:/usr/bin:/bin
+WorkingDirectory=%h/LunarLLMGateway
+ExecStart=/usr/bin/bash %h/LunarLLMGateway/scripts/supervise.sh onion
+Restart=on-failure
+RestartSec=15
+TimeoutStartSec=3600
+KillMode=mixed
+TimeoutStopSec=180
+OOMPolicy=continue
+
+[Install]
+WantedBy=default.target
