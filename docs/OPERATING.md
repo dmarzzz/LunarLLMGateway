@@ -168,8 +168,10 @@ Leave `onion-tor.log` and `onion-attest.log` alone: `onion-up.sh` reads them.
 
 ## Change the model or the prices
 
-Edit `deploy/local/keyd.json`. A model must be in Ollama and needs a price and a
-tier. Commit, then:
+Edit `deploy/local/keyd.json`. A model needs a price and a tier, and
+`upstream_base` must point at the server that has it. That can be any server with
+an OpenAI-style API, and `upstream_key_env` names the variable with its key if it
+needs one. We have only run it with Ollama. Commit, then:
 
 ```sh
 scripts/ob 'bash scripts/onion-up.sh'

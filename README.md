@@ -1,28 +1,50 @@
-# LunarLLMGateway
+<p align="center">
+  <img src="docs/assets/banner.webp" width="100%" alt="lunar llm gateway: a moon made of identical dots, and one amber dot crossing to a thin line">
+</p>
 
-**The lunar way to serve LLM inference. Put it in front of your GPUs, set a
-price, and get paid per request without asking who anyone is.**
+<h3 align="center">Sell inference from your own GPUs. Get paid without asking who anyone is.</h3>
 
-LunarLLMGateway is a gateway for a model you already serve with Ollama, vLLM or
-anything else that speaks the OpenAI API. It adds private payments through
-[zkAPI](https://github.com/ethereum/zkapi): users deposit ETH once, and each
-request then carries a zero-knowledge proof that a deposit covers it, without
-saying which one. There are no accounts and no cards. Users reach your model over
-Tor with an unmodified [lunarproxy](https://github.com/vbuterin/lunarproxy), and
-their apps see a normal OpenAI-style endpoint.
+<p align="center">
+  <a href="#put-it-in-front-of-your-model">Put it in front of your model</a> ·
+  <a href="docs/USING.md">Use one</a> ·
+  <a href="#how-a-paid-request-works">How it works</a> ·
+  <a href="#trust-model">Trust model</a> ·
+  <a href="docs/PHALA.md">Run it in a TEE</a>
+</p>
 
-It is built to run inside a TEE, so that users can check which code handles their
-prompts.
+LunarLLMGateway is the lunar way to serve LLM inference. It sits in front of the
+model server you already run and adds private payments through
+[zkAPI](https://github.com/ethereum/zkapi). Users deposit ETH once. After that,
+each request carries a zero-knowledge proof that some deposit covers it, and the
+proof does not say which one.
 
-**Status, 2026-12-18.** This is a prototype, for **test money only**. The whole
-path from deposit to paid answer works over Tor on one GPU machine, with Ollama
-and a local test chain. That machine is **not a TEE**, so its operator can read
-prompts. The files to run it in a TEE on Phala, with vLLM, exist but have not run
-yet.
+> [!WARNING]
+> **Prototype, test money only (2026-12-18).** Deposit to paid answer works over
+> Tor on one GPU machine, with Ollama and a local test chain. That machine is not
+> a TEE, so its operator can read prompts. The TEE setup for Phala, with vLLM, is
+> written but has not run.
+
+|  | API keys and a card | LunarLLMGateway |
+|---|---|---|
+| **To start, a user needs** | an account, an email, a card | ETH in a shared vault |
+| **Each request carries** | a key tied to that account | a proof that some deposit covers it |
+| **You learn** | who sent every request, and what it says | that it is paid, what it cost, and what it says unless you run in a TEE |
+| **Users reach you at** | your domain and IP address | an onion address |
+| **Their apps see** | an OpenAI-style API | an OpenAI-style API |
 
 ## Put it in front of your model
 
-Point `deploy/local/keyd.json` at your model server and set your prices:
+**1.** Get the code. The box with the GPUs needs the
+[toolchain](docs/BUILD.md#box-toolchain), Tor and a model server.
+
+```sh
+git clone https://github.com/dmarzzz/LunarLLMGateway.git
+cd LunarLLMGateway
+git submodule update --init third_party/zkapi
+```
+
+**2.** Point `deploy/local/keyd.json` at your model and set your price. Anything
+with an OpenAI-style API should fit here; we have run it with Ollama.
 
 ```json
 "upstream_base": "http://127.0.0.1:11434/v1",
@@ -32,12 +54,46 @@ Point `deploy/local/keyd.json` at your model server and set your prices:
 "tiers": {"qwen2.5:7b": 1}
 ```
 
-[docs/OPERATING.md](docs/OPERATING.md) has the rest: the tools to install, how to
-start it, and what to hand to users.
+**3.** Start it on your box over ssh, and it prints your onion addresses.
 
-## What a paid request looks like
+```sh
+export OB_HOST=your-gpu-box
+scripts/ob 'bash scripts/onion-up.sh'
+```
 
-A user deposits 1 test ETH and asks one question:
+[docs/OPERATING.md](docs/OPERATING.md) covers what to hand to users, logs, keys and
+upgrades.
+
+## What users run
+
+Users run [lunarproxy](https://github.com/vbuterin/lunarproxy), unmodified, with our
+build of the zkAPI client. Once they have deposited, your model is a local endpoint:
+
+```sh
+curl -s http://127.0.0.1:8792/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"qwen2.5:7b","messages":[{"role":"user","content":"hi"}]}'
+```
+
+[docs/USING.md](docs/USING.md) has every step, from building the client to
+withdrawing what is left.
+
+## What is in the box
+
+- **Metering that holds.** `keyd` reserves the worst-case cost before it forwards a
+  request, so a key cannot spend past its cap, even with many streams at once.
+- **Short-lived keys.** Each paid session gets a key that expires after 5 minutes.
+  Keys are stored only as hashes.
+- **No prompts in the logs.** The end-to-end test plants a marker in its prompts
+  and fails if any file on the operator's side contains it.
+- **Tor, built in.** The gateway publishes its own onion services. It needs no open
+  port and no domain.
+- **Proof of what runs.** `lunar-verify` checks a TEE's signed evidence against the
+  published setup. The prototype signs with a mock key and says so.
+
+## How a paid request works
+
+A user has deposited 1 test ETH and asks one question:
 
 1. lunarproxy on their machine takes an ordinary OpenAI-style request. Our
    `zkapi-clientd` build proves "some deposit in this vault can pay for this",
@@ -122,16 +178,8 @@ Phala.
 ## Quickstart
 
 - **Use it:** [docs/USING.md](docs/USING.md)
-- **Run it:** [docs/OPERATING.md](docs/OPERATING.md). In short:
-
-  ```sh
-  git clone https://github.com/dmarzzz/LunarLLMGateway.git
-  cd LunarLLMGateway
-  git submodule update --init third_party/zkapi
-  test -f third_party/zkapi/Cargo.toml && scripts/ob 'bash scripts/onion-up.sh'
-  OB_NOSYNC=1 scripts/ob 'bash scripts/stack-status.sh'
-  ```
-
+- **Run it:** [docs/OPERATING.md](docs/OPERATING.md). To check it:
+  `OB_NOSYNC=1 scripts/ob 'bash scripts/stack-status.sh'`
 - **Test it:** `scripts/ob 'bash scripts/check.sh'` runs the Go tests.
   [tests/e2e/README.md](tests/e2e/README.md) describes the test with a real
   deposit, chat and withdrawal. That one **deletes the chain and every balance
