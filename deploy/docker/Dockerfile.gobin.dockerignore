@@ -1,4 +1,4 @@
-# Everything but what Dockerfile.go copies (run/ holds secrets).
+# Everything but what Dockerfile.gobin copies (run/ holds secrets).
 *
 !go.mod
 !cmd

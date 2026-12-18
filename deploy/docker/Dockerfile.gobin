@@ -1,8 +1,8 @@
 # syntax=docker/dockerfile:1
-# Dockerfile.go: keyd, attest and edge, one target each, as static binaries on
+# Dockerfile.gobin: keyd, attest and edge, one target each, as static binaries on
 # a small non-root image. The build context is the repository root:
 #   docker buildx build --platform linux/amd64 --target keyd \
-#     -f deploy/docker/Dockerfile.go -t lunar-keyd .
+#     -f deploy/docker/Dockerfile.gobin -t lunar-keyd .
 # No secret, key, manifest or config is baked in; deploy/phala/compose.yml
 # supplies them at run time. Base images are pinned by digest.
 

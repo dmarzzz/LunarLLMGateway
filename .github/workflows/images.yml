@@ -24,7 +24,7 @@ jobs:
           persist-credentials: false
       - name: hadolint
         run: |
-          for f in deploy/docker/Dockerfile.go deploy/docker/Dockerfile.zkapi deploy/docker/Dockerfile.sidecar; do
+          for f in deploy/docker/Dockerfile.gobin deploy/docker/Dockerfile.zkapi deploy/docker/Dockerfile.sidecar; do
             echo "$f"
             docker run --rm -i hadolint/hadolint:v2.16.1@sha256:e34c5043282e5d76212d5aff8e0cf002fb9348d6ccf19bd487b4a4675a16ff6d < "$f"
           done
@@ -32,15 +32,16 @@ jobs:
         run: shellcheck -x deploy/docker/*.sh deploy/phala/*.sh
       - name: container scripts
         run: deploy/docker/test.sh
-      # A race in the edge's proxy cut about 1 in 200 streamed chats short
+      # A race in the edge's proxy once cut about 1 in 200 streamed chats short
       # (docs/PHALA.md, "Release"), so one green run proves nothing: no image is
-      # built until the stream survives 3000. The Go version is Dockerfile.go's.
+      # built until the stream survives 3000. The Go version is Dockerfile.gobin's.
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: "1.26"
           cache: false
       - name: edge streams whole responses
         run: |
+          go vet ./...
           go test -count=1 ./cmd/edge
           go test -count=3000 -failfast -run '^TestSSEFlush$' ./cmd/edge
       - name: compose
@@ -67,9 +68,9 @@ jobs:
           - {name: ZKAPI, image: lunar-zkapi, file: deploy/docker/Dockerfile.zkapi, context: ., target: ""}
           # The fork's own signer image, unchanged.
           - {name: SIGNER, image: lunar-signer, file: third_party/zkapi/docker/aws/signer/Dockerfile, context: third_party/zkapi/docker/aws/signer, target: ""}
-          - {name: KEYD, image: lunar-keyd, file: deploy/docker/Dockerfile.go, context: ., target: keyd}
-          - {name: ATTEST, image: lunar-attest, file: deploy/docker/Dockerfile.go, context: ., target: attest}
-          - {name: EDGE, image: lunar-edge, file: deploy/docker/Dockerfile.go, context: ., target: edge}
+          - {name: KEYD, image: lunar-keyd, file: deploy/docker/Dockerfile.gobin, context: ., target: keyd}
+          - {name: ATTEST, image: lunar-attest, file: deploy/docker/Dockerfile.gobin, context: ., target: attest}
+          - {name: EDGE, image: lunar-edge, file: deploy/docker/Dockerfile.gobin, context: ., target: edge}
     steps:
       # The submodule commit must be pushed to dmarzzz/zkapi before the tag.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

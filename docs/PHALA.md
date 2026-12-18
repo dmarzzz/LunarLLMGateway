@@ -56,6 +56,8 @@ instead of working insecurely.
 
 ### What a user has to trust
 
+- That their own client accepts only the CVM's CA. With a public CA left trusted,
+  Phala's gateway could still read everything; see [Use it](#8-use-it).
 - Intel TDX, NVIDIA confidential computing, and Phala's KMS, which holds the key
   of the CVM's disk.
 - The code in the release: the compose text and the image digests are measured.
@@ -131,12 +133,15 @@ images, pushes them to GHCR, has GitHub sign an attestation for each digest, and
 collects the digests.
 
 The lint job also sends 3000 streams through the edge, and builds nothing if one
-is cut short. On 2026-12-18 `cmd/edge` still had that fault, in about 1 of 200
-streamed replies to a POST. If `edge streams whole responses` fails, fix
-`cmd/edge`; do not skip the step. Run the same check before you tag:
+is cut short. `cmd/edge` once had that fault, in about 1 of 200 streamed replies
+to a POST. The fix of 2026-12-18 is the `EnableFullDuplex` call in
+`cmd/edge/main.go`, and with it all 3000 pass. If `edge streams whole responses`
+fails, the commit lacks the fix or the fault is back: repair `cmd/edge`, do not
+skip the step. Before you tag, both of these must succeed:
 
 ```sh
-scripts/ob "go test -count=3000 -failfast -run TestSSEFlush ./cmd/edge"
+grep -n EnableFullDuplex cmd/edge/main.go
+scripts/ob 'go vet ./... && go test -count=3000 -failfast -run "^TestSSEFlush$" ./cmd/edge'
 ```
 
 ```sh
@@ -468,7 +473,7 @@ go run ./cmd/lunar-verify --url "$(url 18714)" \
 
 | exit | meaning |
 |---|---|
-| 0 | verified: the quote, the code that runs now, the OS, the manifest and the TLS key. It does not exclude that an earlier compose [leaked the key](#what-a-user-has-to-trust) |
+| 0 | verified: the quote, the code that runs now, the OS, the manifest and the TLS key. Your client must still be [limited to that key's CA](#trust-the-cvms-ca-and-no-other). It does not exclude that an earlier compose [leaked the key](#what-a-user-has-to-trust) |
 | 1 | a check failed. Do not send prompts |
 | 2 | wrong usage |
 | 3 | consistent but **not verified**: no verifier, or a hash was not pinned |
@@ -493,14 +498,92 @@ HTTPS_PROXY=socks5://127.0.0.1:9050 NO_PROXY='' go run ./cmd/lunar-verify \
 
 ## 8. Use it
 
-Clients use our `zkapi-clientd` and an unmodified lunarproxy, exactly as
-`scripts/e2e.sh` does (`scripts/e2e-tor.sh` in onion mode). Only the two values
-of the lunarproxy `--env-file` differ:
+Clients use our `zkapi-clientd` and an unmodified lunarproxy, as `scripts/e2e.sh`
+does (`scripts/e2e-tor.sh` in onion mode), with one difference: here the client
+must also stop trusting public CAs.
+
+### Trust the CVM's CA and no other
+
+lunar-verify shows that the key behind `ca.crt` is in the CVM. That protects
+nobody whose client also accepts other CAs. Phala's gateway holds a publicly
+trusted wildcard certificate for `*.<gateway>`, which covers our hostnames. With
+it, the gateway could end TLS itself, after a VERIFIED result, and read the
+prompts and the inference key.
+
+**Linux.** Use [`clientd.sh`](../deploy/phala/clientd.sh) from this repository in
+place of the `zkapi-clientd` binary. The lunarproxy `--env-file`, with absolute
+paths and no quotes:
 
 ```
 ZKAPI_DEPLOYMENT_MANIFEST=/path/to/manifest.json
+LUNAR_CLIENTD=/path/to/zkapi-clientd
 SSL_CERT_FILE=/path/to/ca.crt
+SSL_CERT_DIR=/nonexistent
 ```
+
+```sh
+lunarproxy config --zkapi-bin "$PWD/deploy/phala/clientd.sh" --env-file /path/to/client.env
+```
+
+Run `zkapi-clientd` by hand, for setup or a withdrawal, through the script too:
+
+```sh
+(set -a; . /path/to/client.env; exec deploy/phala/clientd.sh --config-dir PROFILE withdraw)
+```
+
+Why it takes all three:
+
+- `SSL_CERT_FILE` alone adds our CA. Go still reads the public ones from
+  `/etc/ssl/certs`.
+- `SSL_CERT_DIR` must therefore be set too, to a directory that does not exist.
+  This is enough for `zkapi-clientd`, which is Go.
+- It is **not** enough for `zkapi-walletd`, the wallet process that clientd
+  starts and that receives the inference key. Its TLS library adds the system
+  directories whatever the variables say. `clientd.sh` hides those directories
+  from both programs, sets `SSL_CERT_DIR` itself, and starts nothing if it cannot.
+
+The script needs util-linux and a system that lets users make private mounts.
+Ubuntu 24.04 does not by default. Run the client in a container without public
+CAs there, or allow it with `sysctl kernel.apparmor_restrict_unprivileged_userns=0`,
+which loosens a protection of the whole machine.
+
+**Check it before the first prompt.** A public https site must be refused. Use
+the same two kinds of program, here from the repository root:
+
+```sh
+go build -o run/bin/lunar-verify ./cmd/lunar-verify
+set -a; . /path/to/client.env; set +a
+walletd=$(dirname "$LUNAR_CLIENTD")/zkapi-walletd
+public() { "$@" client --deployment https://example.com/ --listen 127.0.0.1:0 \
+  --state-dir "$(mktemp -d)" --proof-setup-dir /path/to/proof-setup; }
+
+public "$walletd"                                             # control: accepts it
+LUNAR_CLIENTD=$walletd public deploy/phala/clientd.sh         # must refuse it
+LUNAR_CLIENTD=$PWD/run/bin/lunar-verify deploy/phala/clientd.sh \
+  --url https://example.com --manifest "$ZKAPI_DEPLOYMENT_MANIFEST"   # must refuse it
+```
+
+| command | expected |
+|---|---|
+| control | `invalid deployment manifest https://example.com/`: the page arrived, so the certificate was accepted |
+| companion in `clientd.sh` | `failed to fetch deployment manifest` |
+| Go in `clientd.sh` | `x509: certificate signed by unknown authority` |
+
+If the control also says `failed to fetch`, the machine has no network and the
+check shows nothing. If one of the other two gets through, do not send prompts.
+
+**macOS.** Do not use tls mode from a Mac. Go ignores both variables there and
+asks the system, which trusts every public CA. Adding `ca.crt` to the keychain
+makes the client work but leaves the same hole, and it also lets whoever has that
+CA key pose as any website to your Mac. Run the client in a Linux VM as above, or
+use onion mode, also in a Linux VM, because clientd checks our certificate there
+too. A native Mac client needs an SPKI pin in clientd, or a certificate from a
+public CA on a domain that the gateway holds no certificate for. Neither exists
+today.
+
+**Onion mode.** The onion address authenticates the CVM and Phala's gateway is
+not in the path, so a public certificate gives nobody access. `SSL_CERT_FILE` is
+still needed, and the same setup works.
 
 The wallet pays in Sepolia ETH. Make one deposit, one chat and one withdrawal
 yourself before you give the manifest to anyone else.
@@ -663,6 +746,11 @@ From our September run:
   the same, use the dashboard.
 - vLLM was about 1.1x slower inside the TEE.
 
+From testing the client:
+
+- **`SSL_CERT_FILE` and `SSL_CERT_DIR` together do not switch off public CAs in
+  `zkapi-walletd`.** Use [`clientd.sh`](#trust-the-cvms-ca-and-no-other).
+
 From reading the CLI and dstack:
 
 - **Never use `--init-script docker_cleanup` or `--ephemeral-data-disk`.** They
@@ -695,6 +783,7 @@ URLs. For the text of a container's log, see
 | `verify-images.sh` fails | an image without our attestation: do not deploy it, do not use it. Or `gh` is not logged in, or the checkout is not at the tag |
 | `challenger` unhealthy, `signer` healthy | `indexer` is not healthy, the RPC is behind, or a challenge is due and blocked. Look at the signer address in a block explorer, and treat it as urgent when users have deposited |
 | chat fails, everything else works | `vllm` is still loading, or this is a CPU rehearsal |
+| `[clientd.sh] error: this system refuses private mounts` | Ubuntu 24.04 or a container without user namespaces; see [Use it](#trust-the-cvms-ca-and-no-other). Do not go back to the bare binary |
 | lunar-verify fails on `compose-hash-pin` | the CVM runs another release than the one you pinned |
 
 ## What was tested
@@ -705,7 +794,9 @@ On 2026-12-18, without Phala and without Docker:
   hostile env values, `db-init` with the real `zkapi` while its lock is held, a
   change of the signer account with the real `zkapi-challenged` up to its first
   RPC call, `verify-images.sh` against a fake `gh`, and the health checks of
-  `challenger` and `signer` against fake replies.
+  `challenger` and `signer` against fake replies. It also runs `clientd.sh`: the
+  real `zkapi-walletd` accepts https://example.com with both variables set, and
+  refuses it under the script. `zkapi-clientd` itself has not run under it yet.
 - The service commands of the compose ran as sandboxed processes on orbital-one
   (aarch64), against anvil with Sepolia's chain id and a fake dstack socket, in
   both endpoint modes. All origins but the chain RPC answered over SNI

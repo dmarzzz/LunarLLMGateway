@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# test.sh: tests of sidecar.sh, zkapi-run.sh, verify-images.sh and the inline
-# commands and health checks of deploy/phala/compose.yml, without Docker and
-# without Tor. Each service program is a stub that prints its arguments; `zkapi
+# test.sh: tests of sidecar.sh, zkapi-run.sh, verify-images.sh, clientd.sh and
+# the inline commands and health checks of deploy/phala/compose.yml, without
+# Docker and without Tor. Each service program is a stub that prints its arguments; `zkapi
 # db init` and zkapi-challenged also run for real when run/bin has them.
 #   scripts/ob 'bash deploy/docker/test.sh'
 # TEST_SH="busybox sh" runs the scripts in another shell than sh.
@@ -72,6 +72,10 @@ refused() {
   grep -q '^\[sidecar\] error: ' "$T/out" || { cat "$T/out" >&2; die "no reason for $what"; }
   ok "init refuses $what"
 }
+
+# The Go toolchain takes every *.go file for source, so no Dockerfile may end so.
+[ -z "$(find "$ROOT/deploy/docker" "$ROOT/deploy/phala" -name '*.go')" ] || die "a file that Go would compile"
+if grep -rnE 'Dockerfile\.go\b' "$ROOT/deploy" "$ROOT/.github" --exclude=test.sh; then die "a reference to the old Dockerfile name"; fi
 
 nl=$'\n'
 init "$APP_ID" gw.example "$MANIFEST" onion || { cat "$T/out" >&2; die "init, onion endpoints"; }
@@ -258,6 +262,84 @@ git -C "$T/repo" -c user.name=t -c user.email=t@example.invalid -c commit.gpgsig
   commit -q --allow-empty -m later
 if verify_images v1.2.3 "$T/images.env"; then die "verify-images accepts another checkout than the tag"; fi
 ok "verify-images checks every digest against repository, workflow, tag and commit"
+
+# clientd.sh: the client trusts the gateway's CA only.
+cat > "$T/clientd" <<'STUB'
+#!/bin/sh
+echo "started $$ file=$SSL_CERT_FILE dir=$SSL_CERT_DIR"
+for dir in /etc/ssl/certs /etc/pki/tls/certs /etc/security/certificates; do
+  for f in "$dir"/*; do [ ! -e "$f" ] || echo "public CA $f"; done
+done
+grep '^CapEff' /proc/self/status
+printf 'arg %s\n' "$@"
+# A fork has no death signal of its own, so this process must become setpriv.
+[ "$1" != dump ] || exec setpriv --dump
+exit 7
+STUB
+chmod +x "$T/clientd"
+echo CA > "$T/ca.crt"
+MODE=serve
+clientd() { # clientd [NAME=VALUE...]: the wrapper, its output in $T/out
+  env LUNAR_CLIENTD="$T/clientd" SSL_CERT_FILE="$T/ca.crt" "$@" \
+    "$ROOT/deploy/phala/clientd.sh" "$MODE" 'a b' > "$T/out" 2>&1
+}
+clientd_refuses() {
+  local what=$1
+  shift
+  if clientd "$@"; then die "clientd.sh accepts $what"; fi
+  ! grep -q '^started' "$T/out" || die "clientd.sh started the client with $what"
+  grep -q '^\[clientd.sh\] error: ' "$T/out" || { cat "$T/out" >&2; die "clientd.sh: no reason for $what"; }
+}
+clientd_refuses "no CA" SSL_CERT_FILE=
+clientd_refuses "a relative CA path" SSL_CERT_FILE=ca.crt
+clientd_refuses "a missing CA" SSL_CERT_FILE="$T/none.crt"
+clientd_refuses "no client" LUNAR_CLIENTD=
+mkdir "$T/nons"
+printf '#!/bin/sh\nexit 1\n' > "$T/nons/unshare"
+chmod +x "$T/nons/unshare"
+clientd_refuses "a system without private mounts" PATH="$T/nons:$PATH"
+ok "clientd.sh fails closed"
+if unshare --user --map-current-user --keep-caps --mount -- mount -t tmpfs -o ro none /etc 2>/dev/null; then
+  [ ! -s /etc/ssl/certs/ca-certificates.crt ] \
+    || clientd_refuses "a CA in the system directory" SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
+  code=0
+  clientd SSL_CERT_DIR=/etc/ssl/certs || code=$?
+  [ "$code" = 7 ] || { cat "$T/out" >&2; die "clientd.sh lost the exit status: $code"; }
+  grep -q "^started [0-9]* file=$T/ca.crt dir=/nonexistent\$" "$T/out" || { cat "$T/out" >&2; die "clientd.sh environment"; }
+  ! grep '^public CA' "$T/out" || die "clientd.sh leaves public CAs"
+  grep -Eq '^CapEff:[[:space:]]0+$' "$T/out" || die "clientd.sh leaves capabilities"
+  grep -qx 'arg a b' "$T/out" || die "clientd.sh arguments"
+  MODE=dump clientd || die "clientd.sh dump"
+  grep -qi 'death signal: \[none\]' "$T/out" || die "clientd.sh ties the client to a shell"
+  # As a child of lunarproxy: the same pid, and it dies with lunarproxy.
+  cp "$(command -v bash)" "$T/bin/lunarproxy"
+  # shellcheck disable=SC2016
+  env LUNAR_CLIENTD="$T/clientd" SSL_CERT_FILE="$T/ca.crt" "$T/bin/lunarproxy" -c \
+    '"$1" dump & pid=$!; wait "$pid" || true; echo "child $pid"' lunarproxy "$ROOT/deploy/phala/clientd.sh" > "$T/out" 2>&1
+  [ "$(sed -n 's/^child //p' "$T/out")" = "$(sed -n 's/^started \([0-9]*\) .*/\1/p' "$T/out")" ] \
+    || { cat "$T/out" >&2; die "clientd.sh changed the pid"; }
+  grep -qi 'death signal.*term' "$T/out" || { cat "$T/out" >&2; die "clientd.sh lost the death signal"; }
+  ok "clientd.sh hides the public CAs"
+  # The real companion, if a public site answers at all: it must accept the
+  # site's certificate without the wrapper and refuse it within.
+  walletd=$ROOT/run/bin/zkapi-walletd
+  if [ -x "$walletd" ] && curl -fsS -m 10 -o /dev/null https://example.com/ 2>/dev/null; then
+    fetch=(client --deployment https://example.com/ --listen 127.0.0.1:0 --state-dir "$T/walletd"
+      --proof-setup-dir "$ROOT/third_party/zkapi/protocol/setup/v2-concession-dev")
+    client=(env LUNAR_CLIENTD="$walletd" SSL_CERT_FILE="$T/real-ca.crt" SSL_CERT_DIR=/nonexistent)
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -subj /CN=test -days 1 \
+      -keyout "$T/real-ca.key" -out "$T/real-ca.crt" 2>/dev/null
+    "${client[@]}" timeout 30 "$walletd" "${fetch[@]}" > "$T/out" 2>&1 || true
+    grep -q 'invalid deployment manifest' "$T/out" || { cat "$T/out" >&2; die "control: the companion did not reach the site"; }
+    "${client[@]}" timeout 30 "$ROOT/deploy/phala/clientd.sh" "${fetch[@]}" > "$T/out" 2>&1 || true
+    grep -q 'failed to fetch deployment manifest' "$T/out" || { cat "$T/out" >&2; die "the companion trusts a public CA"; }
+    ok "the real companion refuses a public certificate under clientd.sh"
+  else
+    echo "skip the real companion (needs run/bin/zkapi-walletd and https://example.com)"
+  fi
+else
+  echo "skip clientd.sh's mounts (this system refuses them to users)"
+fi
 
 # db-init.
 db_init() { run good env "$@" "${SH[@]}" "$ROOT/deploy/docker/zkapi-run.sh" db-init; }
