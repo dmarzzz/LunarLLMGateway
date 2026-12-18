@@ -46,7 +46,7 @@ if [ "$(uname -s)" != Linux ]; then
   echo "e2e-tor.sh runs on orbital-one only (scripts/ob 'bash scripts/e2e-tor.sh')" >&2
   exit 1
 fi
-for t in go git curl jq cast python3 setsid ss; do
+for t in go git curl jq cast python3 setsid ss timeout; do
   command -v "$t" >/dev/null 2>&1 || { echo "[e2e] missing on PATH: $t" >&2; exit 1; }
 done
 
@@ -243,27 +243,28 @@ source "$RUN/zkapi.env"
   printf 'ZKAPI_DEPLOYMENT_MANIFEST=%s\n' "$ONION_MANIFEST"
   printf 'SSL_CERT_FILE=%s\n' "$RUN/ca/ca.crt"
 } > "$CLIENT_ENV"
-# As in e2e.sh: config --setup saves the profile, then is stopped; the wallet
-# companion gets its own port (no flag sets it).
+# config --setup saves the profile before it starts the wallet companion. The
+# companion's default address (127.0.0.1:8790, no flag sets it) belongs to the
+# host's lunarproxy-direct service here, so setup gets no companion binary: it
+# ends right after saving, before it would contact that address. The profile
+# then gets the real binary and its own companion port.
+NO_WALLETD=$E2E/bin/no-walletd-during-setup
 (
   set -a
   # shellcheck source=/dev/null
   . "$CLIENT_ENV"
   set +a
   export HOME=$LP_HOME
-  exec setsid "$RUN/bin/zkapi-clientd" --config-dir "$ZK_PROFILE" config --setup --network mainnet \
-    --relay-url "tor://$SOCKS" --listen "127.0.0.1:$ZK_PORT" --zkapi-binary "$RUN/bin/zkapi-walletd" \
+  exec timeout 60 "$RUN/bin/zkapi-clientd" --config-dir "$ZK_PROFILE" config --setup --network mainnet \
+    --relay-url "tor://$SOCKS" --listen "127.0.0.1:$ZK_PORT" --zkapi-binary "$NO_WALLETD" \
     --proof-setup-dir "$ZKAPI_PROOF_SETUP_DIR" --web-search=false
-) > "$E2E/setup.log" 2>&1 < /dev/null &
-setup_pid=$!
-wait_for 60 jq -e '.listen and .zkapi.bridge_token' "$ZK_PROFILE/config.json" >/dev/null 2>&1 || true
-kill -INT "$setup_pid" 2>/dev/null || true
-for _ in $(seq 100); do kill -0 "$setup_pid" 2>/dev/null || break; sleep 0.1; done
-kill -KILL "$setup_pid" 2>/dev/null || true
-wait "$setup_pid" 2>/dev/null || true
-kill_own
-[ -s "$ZK_PROFILE/config.json" ] || { tail -n 20 "$E2E/setup.log" >&2; stop profile "zkapi-clientd config --setup made no profile"; }
-jq --arg u "http://127.0.0.1:$WALLET_PORT" '.zkapi.client_url = $u' "$ZK_PROFILE/config.json" > "$ZK_PROFILE/config.json.tmp"
+) > "$E2E/setup.log" 2>&1 < /dev/null || true
+if ! grep -q 'zkapi-walletd companion is not installed' "$E2E/setup.log" || [ ! -s "$ZK_PROFILE/config.json" ]; then
+  tail -n 20 "$E2E/setup.log" >&2
+  stop profile "zkapi-clientd config --setup did not end after saving the profile"
+fi
+jq --arg u "http://127.0.0.1:$WALLET_PORT" --arg b "$RUN/bin/zkapi-walletd" \
+  '.zkapi.client_url = $u | .zkapi.binary = $b' "$ZK_PROFILE/config.json" > "$ZK_PROFILE/config.json.tmp"
 mv "$ZK_PROFILE/config.json.tmp" "$ZK_PROFILE/config.json"
 lp() {
   env HOME="$LP_HOME" XDG_RUNTIME_DIR="$LP_HOME/run" LUNARPROXY_CONFIG="$LP_CONFIG" "$LP_BIN" "$@"
@@ -430,17 +431,14 @@ jq -n --argjson first "$FIRST_MS" --argjson follow "[$(IFS=,; echo "${FOLLOW[*]}
 if e2e_failed; then stop latency "a request failed; its time is not a latency"; fi
 pass latency "first $FIRST_MS ms, follow-up median $(jq .follow_up_median_ms "$RESULTS/latency.json") ms (deposit ${DEPOSIT_S}s, start ${START_S}s)"
 
-# (10) Where the client processes connected. Allowed are SOCKS, each other,
-# and one probe: before its profile names our port, config --setup asks the
-# companion's built-in default (127.0.0.1:8790, not an operator port) whether
-# a companion runs there. Everything else fails: an operator port, a
+# (10) Where the client processes connected. Allowed are SOCKS and each other.
+# Everything else fails: an operator port, the host's other services, a
 # non-loopback peer, DNS.
-COMPANION_DEFAULT=127.0.0.1:8790
 samples=$(sed -n 's/^samples //p' "$RESULTS/peers.txt")
 to_socks=$(awk -v s="$SOCKS" '$3 == "outbound" && $4 == s {print $1}' "$RESULTS/peers.txt" | sort -u | tr '\n' ' ')
-bad=$(awk -v s="$SOCKS" -v d="$COMPANION_DEFAULT" '
+bad=$(awk -v s="$SOCKS" '
   $1 == "samples" { next }
-  $2 == "tcp" && $3 == "outbound" && ($4 == s || $4 == d) { next }
+  $2 == "tcp" && $3 == "outbound" && $4 == s { next }
   $2 == "tcp" && $3 != "outbound" && $4 ~ /^(127\.[0-9.]+|\[::1\]|\[::ffff:127\.[0-9.]+\]):/ { next }
   { print }' "$RESULTS/peers.txt" | tr '\n' ';')
 if [ "${samples:-0}" -lt 50 ]; then
@@ -450,7 +448,7 @@ elif [ -n "$bad" ]; then
 elif [ -z "$to_socks" ]; then
   fail no-loopback "no client connection to $SOCKS was seen"
 else
-  pass no-loopback "$samples samples: ${to_socks% } -> $SOCKS; no operator port, no non-loopback peer, no DNS"
+  pass no-loopback "$samples samples: ${to_socks% } -> $SOCKS; no other service or operator port, no non-loopback peer, no DNS"
 fi
 e2e_log "peers (run/e2e-tor/results/peers.txt):"
 sed 's/^/[e2e]   /' "$RESULTS/peers.txt"
