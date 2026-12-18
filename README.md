@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/assets/banner.webp" width="100%" alt="lunar llm gateway, beside a total eclipse: the disc stays dark and light shows only at its edge">
+  <img src="docs/assets/banner.avif" width="100%" alt="lunar llm gateway, over a map of the Moon's south pole: sunlight circles the terrain and never reaches the outlined craters, where small colored lights sit in the dark">
 </p>
 
 <h3 align="center">Serve the model on your GPUs without asking who is using it.</h3>
@@ -201,3 +201,9 @@ Phala.
 More: [DESIGN.md](DESIGN.md) (decisions), [docs/BUILD.md](docs/BUILD.md)
 (toolchain and zkAPI build), [docs/VERIFIER_SPEC.md](docs/VERIFIER_SPEC.md)
 (zkAPI interfaces).
+
+---
+
+Header: the Moon's south pole, drawn from NASA
+[LOLA elevation data](https://pgda.gsfc.nasa.gov/products/90). The outlined craters
+are permanently shadowed regions, where sunlight never arrives.
