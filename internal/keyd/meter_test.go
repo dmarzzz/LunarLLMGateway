@@ -88,6 +88,12 @@ func TestWorstCaseMath(t *testing.T) {
 	}
 }
 
+// settleAt settles a reservation at the given actual cost.
+func settleAt(r *reservation, actual int64) int64 {
+	r.setCharge(actual)
+	return r.settle()
+}
+
 func TestReserveLimitAndSettleClamp(t *testing.T) {
 	s, err := OpenStore(t.TempDir(), NewLogger(io.Discard))
 	if err != nil {
@@ -98,42 +104,57 @@ func TestReserveLimitAndSettleClamp(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Now()
-	if err := s.reserve(k.Hash, 600, now); err != nil {
+	r600, err := s.reserve(k.Hash, 600, now)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.reserve(k.Hash, 401, now); !errors.Is(err, errLimit) {
+	if _, err := s.reserve(k.Hash, 401, now); !errors.Is(err, errLimit) {
 		t.Fatalf("over-reservation: %v", err)
 	}
-	if err := s.reserve(k.Hash, 400, now); err != nil {
+	r400, err := s.reserve(k.Hash, 400, now)
+	if err != nil {
 		t.Fatalf("exact fit refused: %v", err)
 	}
 	// Actual above the reservation is clamped.
-	if got := s.settle(k.Hash, 600, 10_000); got != 600 {
+	if got := settleAt(r600, 10_000); got != 600 {
 		t.Fatalf("clamp: charged %d", got)
 	}
 	// Negative actual charges nothing.
-	if got := s.settle(k.Hash, 400, -3); got != 0 {
+	if got := settleAt(r400, -3); got != 0 {
 		t.Fatalf("negative: charged %d", got)
 	}
 	u, r, _, _ := s.accounting(k.Hash)
 	if u != 600 || r != 0 {
 		t.Fatalf("usage %d reserved %d", u, r)
 	}
-	// A key disabled after reserving still settles its usage.
-	if err := s.reserve(k.Hash, 300, now); err != nil {
+	// Disabling settles what is in flight, at its known cost or else the worst
+	// case, and the request's own settlement then changes nothing.
+	var stopped int
+	stop := func() { stopped++ }
+	r300, err := s.reserveCovering(k.Hash, 300, 300, now, stop)
+	if err != nil {
 		t.Fatal(err)
 	}
-	s.setDisabled(k.Hash, true)
-	if err := s.reserve(k.Hash, 1, now); !errors.Is(err, errUnauthorized) {
+	r300.setCharge(200)
+	r50, err := s.reserveCovering(k.Hash, 50, 50, now, stop)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.setDisabled(k.Hash, true); err != nil || got.UsageNano != 850 || got.ReservedNano != 0 || stopped != 2 {
+		t.Fatalf("disable: usage %d reserved %d stopped %d err %v", got.UsageNano, got.ReservedNano, stopped, err)
+	}
+	if _, err := s.reserve(k.Hash, 1, now); !errors.Is(err, errUnauthorized) {
 		t.Fatalf("disabled key reserved: %v", err)
 	}
-	s.settle(k.Hash, 300, 250)
+	if a, b := settleAt(r300, 1), settleAt(r50, 1); a != 200 || b != 50 {
+		t.Fatalf("late settle returned %d %d", a, b)
+	}
 	if u, r, _, _ := s.accounting(k.Hash); u != 850 || r != 0 {
 		t.Fatalf("after disabled settle: usage %d reserved %d", u, r)
 	}
 	// Expired keys cannot reserve.
 	s.setDisabled(k.Hash, false)
-	if err := s.reserve(k.Hash, 1, k.ExpiresAt); !errors.Is(err, errUnauthorized) {
+	if _, err := s.reserve(k.Hash, 1, k.ExpiresAt); !errors.Is(err, errUnauthorized) {
 		t.Fatalf("expired key reserved: %v", err)
 	}
 }

@@ -3,18 +3,64 @@ package keyd
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"math"
 	"net/http"
+	"strings"
 )
 
 const (
 	maxChatBody     = 1 << 20
 	maxUpstreamBody = 16 << 20
 )
+
+// chatFields are the request fields keyd reads or forwards. Everything else is
+// dropped: an upstream may give a field keyd does not know a meaning that
+// costs more than was reserved (best_of, models, plugins, chat_template...).
+var chatFields = fieldSet(
+	// Read, checked or rewritten by parseChatRequest.
+	"model", "stream", "stream_options", "max_tokens", "max_completion_tokens", "n",
+	// Forwarded as sent.
+	"messages", "tools", "tool_choice", "parallel_tool_calls", "functions", "function_call",
+	"response_format", "reasoning", "reasoning_effort",
+	"temperature", "top_p", "top_k", "min_p", "seed", "stop",
+	"frequency_penalty", "presence_penalty", "repetition_penalty",
+	"logit_bias", "logprobs", "top_logprobs", "user",
+)
+
+// streamOptionFields are the stream_options fields keyd controls.
+var streamOptionFields = fieldSet("include_usage")
+
+func fieldSet(names ...string) map[string]bool {
+	set := make(map[string]bool, len(names))
+	for _, n := range names {
+		set[n] = true
+	}
+	return set
+}
+
+// onlyFields deletes the fields of obj that are not in known. It reports
+// false when a field is a case variant of a known one: decoders that fold
+// names (Go's encoding/json, so Ollama) would read "MAX_TOKENS" or
+// "max_token\u017f" as max_tokens, overriding the value keyd enforces.
+func onlyFields(obj map[string]any, known map[string]bool) bool {
+	for name := range obj {
+		if known[name] {
+			continue
+		}
+		for k := range known {
+			if strings.EqualFold(name, k) {
+				return false
+			}
+		}
+		delete(obj, name)
+	}
+	return true
+}
 
 // chatUsage is the OpenAI usage object; only token counts are read.
 type chatUsage struct {
@@ -40,14 +86,19 @@ type requestError struct {
 func (e *requestError) Error() string { return e.msg }
 
 // parseChatRequest validates the body and rewrites it: max_tokens becomes the
-// enforced cap, max_completion_tokens is dropped, and streams request a final
-// usage chunk. Error messages never quote the body.
+// enforced cap, max_completion_tokens and fields outside chatFields are
+// dropped, and streams request a final usage chunk. Error messages never quote
+// the body.
 func (s *Server) parseChatRequest(raw []byte) (*chatRequest, error) {
 	var req map[string]any
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
 	if err := dec.Decode(&req); err != nil || req == nil {
 		return nil, &requestError{http.StatusBadRequest, "request body must be a JSON object"}
+	}
+	opts, _ := req["stream_options"].(map[string]any)
+	if !onlyFields(req, chatFields) || !onlyFields(opts, streamOptionFields) {
+		return nil, &requestError{http.StatusBadRequest, "field names must be spelled exactly, in lower case"}
 	}
 	model, _ := req["model"].(string)
 	if _, ok := s.rates[model]; !ok || s.disabled[model] {
@@ -83,13 +134,9 @@ func (s *Server) parseChatRequest(raw []byte) (*chatRequest, error) {
 	}
 	req["max_tokens"] = cr.capTokens
 	delete(req, "max_completion_tokens")
+	delete(req, "stream_options")
 	if cr.stream {
-		opts, _ := req["stream_options"].(map[string]any)
-		if opts == nil {
-			opts = map[string]any{}
-		}
-		opts["include_usage"] = true
-		req["stream_options"] = opts
+		req["stream_options"] = map[string]any{"include_usage": true}
 	}
 	body, err := json.Marshal(req)
 	if err != nil {
@@ -152,7 +199,11 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	// cover is refused (402), not silently truncated: default_max_tokens only
 	// bounds what is forwarded and reserved.
 	need := rt.worstCase(len(raw), cr.asked)
-	switch err := s.store.reserveCovering(hash, worst, need, s.now()); {
+	// ctx ends when the client leaves or the key stops being usable.
+	ctx, cancel := context.WithCancelCause(r.Context())
+	defer cancel(nil)
+	res, err := s.store.reserveCovering(hash, worst, need, s.now(), func() { cancel(errKeyRetired) })
+	switch {
 	case errors.Is(err, errLimit):
 		s.reject(w, route, prefix, http.StatusPaymentRequired, "key spending limit would be exceeded; lower max_tokens or use a key with more remaining limit")
 		return
@@ -162,15 +213,16 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Settlement: charge the worst case unless the outcome proves otherwise.
-	st := &settlement{charge: worst, status: http.StatusOK, outcome: "ok"}
+	st := &settlement{res: res, status: http.StatusOK, outcome: "ok"}
 	defer func() {
-		charged := s.store.settle(hash, worst, st.charge)
+		charged := res.settle()
 		s.log.request(route, prefix, cr.model, st.status, len(raw), st.respBytes, charged, st.outcome)
 	}()
 
-	up, err := http.NewRequestWithContext(r.Context(), http.MethodPost, s.upstreamURL, bytes.NewReader(cr.body))
+	up, err := http.NewRequestWithContext(ctx, http.MethodPost, s.upstreamURL, bytes.NewReader(cr.body))
 	if err != nil {
-		st.charge, st.status, st.outcome = 0, http.StatusInternalServerError, "request_build_failed"
+		res.setCharge(0)
+		st.status, st.outcome = http.StatusInternalServerError, "request_build_failed"
 		writeError(w, http.StatusInternalServerError, "internal error")
 		return
 	}
@@ -185,12 +237,12 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	}
 	resp, err := s.client.Do(up)
 	if err != nil {
-		if r.Context().Err() != nil {
-			// The client left while the upstream may already be working.
-			st.status, st.outcome = 499, "client_gone"
+		if st.interrupted(w, ctx) {
+			// The upstream may already have been working: the worst case stands.
 			return
 		}
-		st.charge, st.status, st.outcome = 0, http.StatusBadGateway, "upstream_unavailable"
+		res.setCharge(0)
+		st.status, st.outcome = http.StatusBadGateway, "upstream_unavailable"
 		writeError(w, http.StatusBadGateway, "upstream unavailable")
 		return
 	}
@@ -201,24 +253,42 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if cr.stream {
-		s.relayStream(w, r, resp, rt, worst, st)
+		s.relayStream(ctx, w, resp, rt, st)
 	} else {
-		s.relayJSON(w, r, resp, rt, worst, st)
+		s.relayJSON(ctx, w, resp, rt, st)
 	}
 }
 
-// settlement accumulates what handleChat logs and charges.
+// settlement accumulates what handleChat logs and the charge it settles.
 type settlement struct {
-	charge    int64
+	res       *reservation
 	status    int
 	respBytes int
 	outcome   string
 }
 
+const keyRetiredMsg = "key was disabled, deleted or expired during the request"
+
+// interrupted reports whether ctx ended before a response was started, and if
+// so records why; a client whose key was retired gets a 401.
+func (st *settlement) interrupted(w http.ResponseWriter, ctx context.Context) bool {
+	if ctx.Err() == nil {
+		return false
+	}
+	if context.Cause(ctx) == errKeyRetired {
+		st.status, st.outcome = http.StatusUnauthorized, "key_retired"
+		writeError(w, http.StatusUnauthorized, keyRetiredMsg)
+	} else {
+		st.status, st.outcome = 499, "client_gone"
+	}
+	return true
+}
+
 // forwardUpstreamError relays an upstream 4xx (status and body) or maps a
 // 5xx to a generic 502. Nothing is charged: the upstream refused the work.
 func (s *Server) forwardUpstreamError(w http.ResponseWriter, resp *http.Response, st *settlement) {
-	st.charge, st.outcome = 0, "upstream_error"
+	st.res.setCharge(0)
+	st.outcome = "upstream_error"
 	st.status = resp.StatusCode
 	if resp.StatusCode >= 500 || resp.StatusCode < 400 {
 		n, _ := io.Copy(io.Discard, io.LimitReader(resp.Body, maxUpstreamBody))
@@ -239,12 +309,11 @@ func (s *Server) forwardUpstreamError(w http.ResponseWriter, resp *http.Response
 
 // relayJSON forwards a non-streaming completion with usage.cost (USD) set to
 // the charged amount.
-func (s *Server) relayJSON(w http.ResponseWriter, r *http.Request, resp *http.Response, rt rate, worst int64, st *settlement) {
+func (s *Server) relayJSON(ctx context.Context, w http.ResponseWriter, resp *http.Response, rt rate, st *settlement) {
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxUpstreamBody+1))
 	st.respBytes = len(data)
 	if err != nil || len(data) > maxUpstreamBody {
-		if r.Context().Err() != nil {
-			st.status, st.outcome = 499, "client_gone"
+		if st.interrupted(w, ctx) {
 			return
 		}
 		st.status, st.outcome = http.StatusBadGateway, "upstream_read_failed"
@@ -256,9 +325,9 @@ func (s *Server) relayJSON(w http.ResponseWriter, r *http.Request, resp *http.Re
 	dec.UseNumber()
 	if dec.Decode(&doc) == nil && doc != nil {
 		if u := usageFromDoc(doc); u != nil {
-			st.charge = min(rt.cost(u.PromptTokens, u.CompletionTokens), worst)
+			charge := st.res.setCharge(rt.cost(u.PromptTokens, u.CompletionTokens))
 			um := doc["usage"].(map[string]any)
-			um["cost"] = usd(st.charge)
+			um["cost"] = usd(charge)
 			if out, err := json.Marshal(doc); err == nil {
 				data = out
 			}
@@ -303,7 +372,7 @@ func tokenCount(v any) (int64, error) {
 
 // relayStream passes SSE lines through as they arrive, flushing each, and
 // watches data lines for the final usage chunk.
-func (s *Server) relayStream(w http.ResponseWriter, r *http.Request, resp *http.Response, rt rate, worst int64, st *settlement) {
+func (s *Server) relayStream(ctx context.Context, w http.ResponseWriter, resp *http.Response, rt rate, st *settlement) {
 	ct := resp.Header.Get("Content-Type")
 	if ct == "" {
 		ct = "text/event-stream"
@@ -317,14 +386,17 @@ func (s *Server) relayStream(w http.ResponseWriter, r *http.Request, resp *http.
 	rc := http.NewResponseController(w)
 	_ = rc.Flush()
 
-	var usage *chatUsage
+	metered := false
 	br := bufio.NewReaderSize(resp.Body, 32<<10)
 	for {
 		line, err := br.ReadBytes('\n')
 		if len(line) > 0 {
 			st.respBytes += len(line)
 			if u := sseUsage(line); u != nil {
-				usage = u
+				// Before the client sees it: a key retired once the stream
+				// looks finished is then charged the actual cost.
+				st.res.setCharge(rt.cost(u.PromptTokens, u.CompletionTokens))
+				metered = true
 			}
 			if _, werr := w.Write(line); werr != nil {
 				st.outcome = "client_gone"
@@ -337,18 +409,22 @@ func (s *Server) relayStream(w http.ResponseWriter, r *http.Request, resp *http.
 		}
 		if err != nil {
 			if err != io.EOF {
-				if r.Context().Err() != nil {
+				switch {
+				case context.Cause(ctx) == errKeyRetired:
+					st.outcome = "key_retired"
+					event, _ := json.Marshal(map[string]apiError{"error": {Message: keyRetiredMsg, Code: http.StatusUnauthorized}})
+					_, _ = fmt.Fprintf(w, "\n\ndata: %s\n\n", event)
+					_ = rc.Flush()
+				case ctx.Err() != nil:
 					st.outcome = "client_gone"
-				} else {
+				default:
 					st.outcome = "upstream_stream_failed"
 				}
 			}
 			break
 		}
 	}
-	if usage != nil {
-		st.charge = min(rt.cost(usage.PromptTokens, usage.CompletionTokens), worst)
-	} else if st.outcome == "ok" {
+	if !metered && st.outcome == "ok" {
 		st.outcome = "no_usage"
 	}
 }

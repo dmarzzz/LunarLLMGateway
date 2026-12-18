@@ -91,50 +91,112 @@ func limitNano(limitUSD float64) int64 {
 // usd converts nano-USD to USD.
 func usd(nano int64) float64 { return float64(nano) / nanoPerUSD }
 
+// reservation is one in-flight request's claim on its key's limit. It is
+// settled exactly once: by the request when it ends, or by the store when the
+// key is disabled, deleted or expires first. Fields are guarded by store.mu.
+type reservation struct {
+	store   *Store
+	key     *Key
+	worst   int64
+	charge  int64 // what settling charges; the worst case until usage is known
+	settled bool
+	expiry  *time.Timer
+	cancel  func() // stops the request; called without store.mu
+}
+
 // reserve sets aside worst nano-USD against the key's remaining limit. It
 // re-checks the key under the store lock, so a key disabled, deleted or
 // expired since authentication is refused.
-func (s *Store) reserve(hash string, worst int64, now time.Time) error {
-	return s.reserveCovering(hash, worst, worst, now)
+func (s *Store) reserve(hash string, worst int64, now time.Time) (*reservation, error) {
+	return s.reserveCovering(hash, worst, worst, now, func() {})
 }
 
 // reserveCovering is reserve that also refuses unless the remaining limit
-// covers need (>= worst), the cost of what the client asked for.
-func (s *Store) reserveCovering(hash string, worst, need int64, now time.Time) error {
+// covers need (>= worst), the cost of what the client asked for. cancel is
+// called if the key is disabled, deleted or expires before the reservation is
+// settled; by then the store has settled it.
+func (s *Store) reserveCovering(hash string, worst, need int64, now time.Time, cancel func()) (*reservation, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	k := s.keys[hash]
 	if k == nil || !k.usable(now) {
-		return errUnauthorized
+		return nil, errUnauthorized
 	}
 	if worst < 0 || max(worst, need) > k.LimitNano-k.UsageNano-k.ReservedNano {
-		return errLimit
+		return nil, errLimit
 	}
 	k.ReservedNano += worst
-	return nil
+	r := &reservation{store: s, key: k, worst: worst, charge: worst, cancel: cancel}
+	if s.inflight[hash] == nil {
+		s.inflight[hash] = make(map[*reservation]struct{})
+	}
+	s.inflight[hash][r] = struct{}{}
+	r.expiry = time.AfterFunc(k.ExpiresAt.Sub(now), r.expire)
+	return r, nil
 }
 
-// settle releases a reservation and charges the actual cost, clamped to the
-// reservation. It applies even to keys disabled or deleted since the
-// reservation, and persists when usage changed. It returns the charge.
-func (s *Store) settle(hash string, reserved, actual int64) int64 {
-	charge := min(max(actual, 0), reserved)
-	s.mu.Lock()
-	k := s.keys[hash]
-	if k == nil {
-		s.mu.Unlock()
-		return 0
+// setCharge records the request's actual cost, clamped to the reservation. It
+// returns the amount charged, which no longer changes once settled.
+func (r *reservation) setCharge(actual int64) int64 {
+	r.store.mu.Lock()
+	defer r.store.mu.Unlock()
+	if !r.settled {
+		r.charge = min(max(actual, 0), r.worst)
 	}
-	k.ReservedNano -= reserved
-	if k.ReservedNano < 0 {
-		k.ReservedNano = 0
-	}
-	k.UsageNano += charge
-	s.mu.Unlock()
-	if charge > 0 {
-		if err := s.persist(); err != nil {
-			s.log.persistFailed(err)
+	return r.charge
+}
+
+// settle releases the reservation and charges the key, unless the store did
+// so already, and persists when usage changed. It returns the charge.
+func (r *reservation) settle() int64 {
+	r.store.mu.Lock()
+	settledNow := r.settleLocked()
+	charge := r.charge
+	r.store.mu.Unlock()
+	if settledNow && charge > 0 {
+		if err := r.store.persist(); err != nil {
+			r.store.log.persistFailed(err)
 		}
 	}
 	return charge
+}
+
+// settleLocked moves the charge from reserved to used. It reports false if
+// the reservation was already settled. store.mu must be held.
+func (r *reservation) settleLocked() bool {
+	if r.settled {
+		return false
+	}
+	r.settled = true
+	r.expiry.Stop()
+	r.key.ReservedNano -= r.worst
+	r.key.UsageNano += r.charge
+	set := r.store.inflight[r.key.Hash]
+	delete(set, r)
+	if len(set) == 0 {
+		delete(r.store.inflight, r.key.Hash)
+	}
+	return true
+}
+
+// expire settles and stops the request when its key expires.
+func (r *reservation) expire() {
+	r.settle()
+	r.cancel()
+}
+
+// retireLocked settles every in-flight reservation of a key that is no longer
+// usable, so its reported usage is final, and returns a function that stops
+// those requests. store.mu must be held; call the result after releasing it.
+func (s *Store) retireLocked(hash string) (stop func()) {
+	var cancels []func()
+	for r := range s.inflight[hash] {
+		r.settleLocked()
+		cancels = append(cancels, r.cancel)
+	}
+	return func() {
+		for _, cancel := range cancels {
+			cancel()
+		}
+	}
 }

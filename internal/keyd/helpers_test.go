@@ -54,7 +54,9 @@ type upstreamBehavior struct {
 	noUsage          bool
 	delay            time.Duration // pause between stream chunks
 	gate             chan struct{} // stream: wait for close before the last chunks
+	hang             bool          // send nothing and wait for the client to leave
 	hangAfterFirst   bool          // stream: send one chunk then wait for the client to leave
+	hangAfterUsage   bool          // stream: send the usage chunk then wait for the client to leave
 }
 
 // fakeUpstream is an OpenAI-compatible chat server for tests.
@@ -101,6 +103,10 @@ func (f *fakeUpstream) serve(w http.ResponseWriter, r *http.Request) {
 	f.requests = append(f.requests, recordedRequest{Header: r.Header.Clone(), Body: body})
 	b := f.b
 	f.mu.Unlock()
+	if b.hang {
+		<-r.Context().Done()
+		return
+	}
 	if b.status != 0 {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(b.status)
@@ -158,6 +164,10 @@ func serveStream(w http.ResponseWriter, r *http.Request, b upstreamBehavior, bod
 	opts, _ := body["stream_options"].(map[string]any)
 	if inc, _ := opts["include_usage"].(bool); inc && !b.noUsage {
 		chunk(map[string]any{"id": "c", "object": "chat.completion.chunk", "choices": []any{}, "usage": usage})
+	}
+	if b.hangAfterUsage {
+		<-r.Context().Done()
+		return
 	}
 	io.WriteString(w, "data: [DONE]\n\n")
 	rc.Flush()

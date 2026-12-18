@@ -36,13 +36,14 @@ func TestStorePersistReload(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Now()
-	if err := s.reserve(k.Hash, 1000, now); err != nil {
+	res, err := s.reserve(k.Hash, 1000, now)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if got := s.settle(k.Hash, 1000, 700); got != 700 {
+	if got := settleAt(res, 700); got != 700 {
 		t.Fatalf("settled %d", got)
 	}
-	if err := s.reserve(k.Hash, 5000, now); err != nil { // left in flight
+	if _, err := s.reserve(k.Hash, 5000, now); err != nil { // left in flight
 		t.Fatal(err)
 	}
 	if _, err := s.setDisabled(k2.Hash, true); err != nil {

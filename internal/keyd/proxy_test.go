@@ -238,17 +238,93 @@ func TestProxyStreamIncrementalAndUsage(t *testing.T) {
 	}
 }
 
-func TestProxyStreamKeepsClientStreamOptions(t *testing.T) {
+func TestProxyForwardsOnlyKnownFields(t *testing.T) {
 	h := newHarness(t, nil)
 	key, _ := h.createKey(1, testExpiry)
 	body := chatBody(testModel, "hi", true)
-	body["stream_options"] = map[string]any{"include_usage": false, "other": "x"}
+	body["stream_options"] = map[string]any{"include_usage": false, "continuous_usage_stats": true}
+	body["temperature"] = 0.5
+	body["best_of"] = 8
+	body["models"] = []string{"expensive-model"}
+	body["chat_template"] = "x"
 	resp := h.raw("POST", "/v1/chat/completions", key, body)
 	io.Copy(io.Discard, resp.Body)
 	resp.Body.Close()
-	opts := h.up.recorded()[0].Body["stream_options"].(map[string]any)
-	if opts["include_usage"] != true || opts["other"] != "x" {
-		t.Fatalf("stream_options = %v", opts)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatal(resp.StatusCode)
+	}
+	sent := h.up.recorded()[0].Body
+	for _, f := range []string{"best_of", "models", "chat_template"} {
+		if _, ok := sent[f]; ok {
+			t.Errorf("%s forwarded", f)
+		}
+	}
+	if num(t, sent["temperature"]) != 0.5 || sent["messages"] == nil {
+		t.Fatalf("known fields altered: %v", sent)
+	}
+	if got := string(mustJSON(t, sent["stream_options"])); got != `{"include_usage":true}` {
+		t.Fatalf("stream_options = %s", got)
+	}
+}
+
+// TestProxyFoldedFieldsRejected: Go's encoding/json (so Ollama) matches field
+// names under Unicode case folding. A variant spelling that keyd forwarded
+// would override the enforced cap, as the first check here demonstrates.
+func TestProxyFoldedFieldsRejected(t *testing.T) {
+	type upstreamView struct {
+		MaxTokens int64 `json:"max_tokens"`
+		Stream    bool  `json:"stream"`
+	}
+	var v upstreamView
+	if err := json.Unmarshal([]byte(`{"max_tokens":2,"max_token\u017f":25}`), &v); err != nil || v.MaxTokens != 25 {
+		t.Fatalf("decoder no longer folds names: %+v %v", v, err)
+	}
+
+	h := newHarness(t, nil)
+	key, hash := h.createKey(1, testExpiry)
+	for _, extra := range []string{
+		`"max_token\u017f":25`,
+		`"max_to\u212aens":25`,
+		`"max_tokenſ":25`,
+		`"MAX_TOKENS":25`,
+		`"max_completion_to\u212aens":25`,
+		`"max_completion_token\u017f":25`,
+		`"\u017ftream":true`,
+		`"\u017ftream_options":{}`,
+		`"stream_option\u017f":{}`,
+		`"stream_options":{"include_u\u017fage":false}`,
+		`"stream_options":{"Include_Usage":false}`,
+		`"N":4`,
+		`"Model":"other-model"`,
+	} {
+		for _, stream := range []string{"false", "true"} {
+			body := `{"model":"` + testModel + `","messages":[{"role":"user","content":"hi"}],"max_tokens":2,"stream":` + stream + `,` + extra + `}`
+			status, out := h.do("POST", "/v1/chat/completions", key, body)
+			if status != http.StatusBadRequest {
+				t.Errorf("%s stream=%s: %d, want 400", extra, stream, status)
+				continue
+			}
+			assertError(t, out, http.StatusBadRequest)
+		}
+	}
+	if n := len(h.up.recorded()); n != 0 {
+		t.Fatalf("%d folded requests reached the upstream", n)
+	}
+	if u, r, _ := h.usageNano(hash); u != 0 || r != 0 {
+		t.Fatalf("rejected requests charged: %d %d", u, r)
+	}
+
+	// What is forwarded decodes to the enforced values. A name that folds to
+	// nothing known is dropped, and the last exact duplicate is what keyd
+	// both enforces and forwards.
+	status, _ := h.do("POST", "/v1/chat/completions", key,
+		`{"model":"`+testModel+`","messages":[],"max_tokens":50,"max_tokens":2,"max_tokens ":25}`)
+	if status != http.StatusOK {
+		t.Fatal(status)
+	}
+	v = upstreamView{}
+	if err := json.Unmarshal(mustJSON(t, h.up.recorded()[0].Body), &v); err != nil || v.MaxTokens != 2 || v.Stream {
+		t.Fatalf("upstream sees %+v %v", v, err)
 	}
 }
 

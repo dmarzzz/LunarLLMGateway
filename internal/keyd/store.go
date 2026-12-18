@@ -18,6 +18,7 @@ var (
 	errNotFound     = errors.New("key not found")
 	errUnauthorized = errors.New("invalid, disabled or expired key")
 	errLimit        = errors.New("key spending limit would be exceeded")
+	errKeyRetired   = errors.New("key disabled, deleted or expired during the request")
 )
 
 // Key is one issued runtime key. Only the sha256 hash of the plaintext key is
@@ -46,8 +47,9 @@ type stateFile struct {
 // Store holds all keys in memory behind one mutex and persists them
 // atomically to state_dir/keys.json.
 type Store struct {
-	mu   sync.Mutex
-	keys map[string]*Key
+	mu       sync.Mutex
+	keys     map[string]*Key
+	inflight map[string]map[*reservation]struct{} // unsettled reservations by key hash
 
 	dir       string
 	persistMu sync.Mutex // serializes snapshot+write so the newest state lands last
@@ -63,7 +65,7 @@ func OpenStore(dir string, logger *slog.Logger) (*Store, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("store: %w", err)
 	}
-	s := &Store{keys: make(map[string]*Key), dir: dir, log: eventLog{logger}}
+	s := &Store{keys: make(map[string]*Key), inflight: make(map[string]map[*reservation]struct{}), dir: dir, log: eventLog{logger}}
 	data, err := os.ReadFile(filepath.Join(dir, stateFileName))
 	if errors.Is(err, os.ErrNotExist) {
 		return s, nil
@@ -190,7 +192,9 @@ func (s *Store) get(hash string) (Key, error) {
 	return *k, nil
 }
 
-// setDisabled updates the disabled flag and persists. The in-memory change
+// setDisabled updates the disabled flag and persists. Disabling first settles
+// and then stops the key's in-flight requests, so the returned usage is final:
+// serverd reads it once and bills the lease from it. The in-memory change
 // stands even if persisting fails (the caller reports the error).
 func (s *Store) setDisabled(hash string, disabled bool) (Key, error) {
 	s.mu.Lock()
@@ -200,12 +204,18 @@ func (s *Store) setDisabled(hash string, disabled bool) (Key, error) {
 		return Key{}, errNotFound
 	}
 	k.Disabled = disabled
+	stop := func() {}
+	if disabled {
+		stop = s.retireLocked(hash)
+	}
 	c := *k
 	s.mu.Unlock()
+	stop()
 	return c, s.persist()
 }
 
-// remove tombstones a key and persists.
+// remove tombstones a key, settles and stops its in-flight requests, and
+// persists.
 func (s *Store) remove(hash string) error {
 	s.mu.Lock()
 	k := s.keys[hash]
@@ -214,7 +224,9 @@ func (s *Store) remove(hash string) error {
 		return errNotFound
 	}
 	k.Deleted = true
+	stop := s.retireLocked(hash)
 	s.mu.Unlock()
+	stop()
 	return s.persist()
 }
 

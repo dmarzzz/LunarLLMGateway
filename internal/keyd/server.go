@@ -52,8 +52,8 @@ func NewServer(cfg *Config, store *Store, logger *slog.Logger) *Server {
 	}
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.MaxIdleConnsPerHost = 64
-	// No overall timeout: streams may run for minutes. Requests carry the
-	// client's context, so a departed client cancels the upstream call.
+	// No overall timeout: streams may run for minutes. Requests carry a
+	// context that ends when the client leaves or the key is retired.
 	s.client = &http.Client{
 		Transport: tr,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
