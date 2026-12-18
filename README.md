@@ -1,22 +1,24 @@
 <p align="center">
-  <img src="docs/assets/banner.webp" width="100%" alt="lunar llm gateway: a moon made of identical dots, and one amber dot crossing to a thin line">
+  <img src="docs/assets/banner.webp" width="100%" alt="lunar llm gateway, beside a total eclipse: the disc stays dark and light shows only at its edge">
 </p>
 
-<h3 align="center">Sell inference from your own GPUs. Get paid without asking who anyone is.</h3>
+<h3 align="center">Serve the model on your GPUs without asking who is using it.</h3>
 
 <p align="center">
-  <a href="#put-it-in-front-of-your-model">Put it in front of your model</a> ·
+  <a href="#what-it-hides-and-what-it-does-not">What it hides</a> ·
+  <a href="#how-a-request-works">How it works</a> ·
+  <a href="#put-it-in-front-of-your-model">Run it</a> ·
   <a href="docs/USING.md">Use one</a> ·
-  <a href="#how-a-paid-request-works">How it works</a> ·
-  <a href="#trust-model">Trust model</a> ·
-  <a href="docs/PHALA.md">Run it in a TEE</a>
+  <a href="#trust-model">Trust model</a>
 </p>
 
-LunarLLMGateway is the lunar way to serve LLM inference. It sits in front of the
-model server you already run and adds private payments through
-[zkAPI](https://github.com/ethereum/zkapi). Users deposit ETH once. After that,
-each request carries a zero-knowledge proof that some deposit covers it, and the
-proof does not say which one.
+LunarLLMGateway turns a model server you already run into a private inference
+endpoint. It is built for people who use
+[lunarproxy](https://github.com/vbuterin/lunarproxy): their apps talk to an
+OpenAI-style API on their own machine, and the requests reach your GPUs over Tor.
+Each session is paid for with a [zkAPI](https://github.com/ethereum/zkapi) proof.
+It shows that some deposit in a shared vault covers the cost, and does not say
+which one. Nobody needs an account.
 
 > [!WARNING]
 > **Prototype, test money only (2026-12-18).** Deposit to paid answer works over
@@ -24,13 +26,37 @@ proof does not say which one.
 > a TEE, so its operator can read prompts. The TEE setup for Phala, with vLLM, is
 > written but has not run.
 
-|  | API keys and a card | LunarLLMGateway |
+## What it hides, and what it does not
+
+Three things can give a user away to whoever runs the model: the network, the
+payment and the prompt itself. The gateway treats each one separately.
+
+| | what the gateway does | what you, the operator, can still see |
 |---|---|---|
-| **To start, a user needs** | an account, an email, a card | ETH in a shared vault |
-| **Each request carries** | a key tied to that account | a proof that some deposit covers it |
-| **You learn** | who sent every request, and what it says | that it is paid, what it cost, and what it says unless you run in a TEE |
-| **Users reach you at** | your domain and IP address | an onion address |
-| **Their apps see** | an OpenAI-style API | an OpenAI-style API |
+| **Network** | It is reached through Tor onion services, so no client IP address arrives. | The time and size of every request. |
+| **Payment** | It checks a zero-knowledge proof, then issues a key that expires after 5 minutes. | What each request cost, and which requests share a key. With few users, amounts and timing can [point to a deposit](#who-sees-what). |
+| **Prompt** | It writes no prompts to its own files. Running it in a TEE, so that you cannot read them in memory either, is planned and [rests on more trust](#what-users-trust). | In the prototype, every prompt and answer, if you look. Your model server may also log them. |
+
+What a prompt says, and how it is written, can also identify someone. The gateway
+does not change prompts. lunarproxy has an optional rewriter for that, which runs
+on the user's side before anything is sent.
+
+## How a request works
+
+A user has deposited 1 test ETH and asks one question:
+
+1. lunarproxy on their machine takes an ordinary OpenAI-style request. Our
+   `zkapi-clientd` build proves "some deposit in this vault can pay for this",
+   without saying which.
+2. Our zkAPI server checks the proof. It gets a key from `keyd` that expires
+   after 5 minutes and has a spending cap (0.00005 ETH, about $0.15).
+3. The question goes to `keyd` over Tor with that key. `keyd` sends it to
+   `qwen2.5:7b` and adds the cost to the key.
+4. The server settles the key, and the private balance drops by the cost.
+
+In our last test over Tor the deposit took 16 minutes, the first answer 46
+seconds and the next two 11 and 30 seconds. Four short requests cost 7 gwei, or
+0.000000007 ETH.
 
 ## Put it in front of your model
 
@@ -44,7 +70,7 @@ cd LunarLLMGateway
 git submodule update --init third_party/zkapi
 ```
 
-**2.** Point `deploy/local/keyd.json` at your model and set your price. Anything
+**2.** Point `deploy/local/keyd.json` at your model and set its price. Anything
 with an OpenAI-style API should fit here; we have run it with Ollama.
 
 ```json
@@ -68,7 +94,8 @@ upgrades.
 ## What users run
 
 Users run [lunarproxy](https://github.com/vbuterin/lunarproxy), unmodified, with our
-build of the zkAPI client. Once they have deposited, your model is a local endpoint:
+build of the zkAPI client. Once they have deposited, your model is a
+local endpoint:
 
 ```sh
 curl -s http://127.0.0.1:8792/v1/chat/completions \
@@ -81,34 +108,17 @@ withdrawing what is left.
 
 ## What is in the box
 
-- **Metering that holds.** `keyd` reserves the worst-case cost before it forwards a
+- **Onion services.** The gateway publishes its own. It needs no open port and no
+  domain.
+- **Short-lived keys.** `keyd` issues one for each paid session and stores only its
+  hash.
+- **Spending caps.** `keyd` reserves the worst-case cost before it forwards a
   request, so a key cannot spend past its cap, even with many streams at once.
-- **Short-lived keys.** Each paid session gets a key that expires after 5 minutes.
-  Keys are stored only as hashes.
-- **No prompts in the gateway's files.** The end-to-end test plants a marker in its
-  prompts and fails if any file the gateway writes contains it. Your model server
-  keeps its own logs, which the test does not check.
-- **Tor, built in.** The gateway publishes its own onion services. It needs no open
-  port and no domain.
-- **Proof of what runs.** `lunar-verify` checks a TEE's signed evidence against the
+- **A test for prompt leaks.** The end-to-end test plants a marker in its prompts and
+  fails if any file the gateway writes contains it. Your model server keeps its own
+  logs, which the test does not check.
+- **Attestation.** `lunar-verify` checks a TEE's signed evidence against the
   published setup. The prototype signs with a mock key and says so.
-
-## How a paid request works
-
-A user has deposited 1 test ETH and asks one question:
-
-1. lunarproxy on their machine takes an ordinary OpenAI-style request. Our
-   `zkapi-clientd` build proves "some deposit in this vault can pay for this",
-   without saying which.
-2. Our zkAPI server checks the proof. It gets a key from `keyd` that expires
-   after 5 minutes and has a spending cap (0.00005 ETH, about $0.15).
-3. The question goes to `keyd` over Tor with that key. `keyd` sends it to
-   `qwen2.5:7b` and adds the cost to the key.
-4. The server settles the key, and the private balance drops by the cost.
-
-In our last test over Tor the deposit took 16 minutes, the first answer 46
-seconds and the next two 11 and 30 seconds. Four short requests cost 7 gwei, or
-0.000000007 ETH.
 
 ## Trust model
 
