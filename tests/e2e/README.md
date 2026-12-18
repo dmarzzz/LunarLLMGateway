@@ -42,9 +42,11 @@ serverd charges a lease from the USD usage keyd reports (`pricing.rs`
     gwei      = ceil(micro_usd * units_per_eth * 10^decimals / (answer * 1e6))
 
 with the lease's own billing quote (`units_per_eth` 1e9, `decimals` 8, the mock
-feed's `answer` 3000e8): at $3000/ETH one micro-USD is 1/3 gwei, so a tiny
-chat costs 1 gwei. The check is exact, not approximate, and the wallet's
-balance must drop by exactly the sum of the charges.
+feed's `answer` 3000e8): at $3000/ETH one micro-USD is 1/3 gwei, so the
+smallest nonzero charge is 1 gwei, and the gate's chat plus stream (about 13
+micro-USD on one lease) costs about 5 gwei. The check is exact, not
+approximate, and the wallet's balance must drop by exactly the sum of the
+charges.
 
 ## Ports and state
 
