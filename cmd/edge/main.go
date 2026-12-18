@@ -323,7 +323,7 @@ func newProxy(role, backend string, errorLog *log.Logger) (http.Handler, error) 
 		ResponseHeaderTimeout: 180 * time.Second,
 	}
 	msg := "edge: " + role + ": backend unavailable"
-	return &httputil.ReverseProxy{
+	proxy := &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(target)
 			pr.Out.Host = pr.In.Host
@@ -338,7 +338,15 @@ func newProxy(role, backend string, errorLog *log.Logger) (http.Handler, error) 
 			errorLog.Print(msg)
 			writeError(w, http.StatusBadGateway, "backend unavailable")
 		},
-	}, nil
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// By default an HTTP/1 server closes the request body when the response
+		// starts. The transport may still be reading that body's EOF; it then
+		// aborts the backend connection and the response is cut short. Writers
+		// without the method (HTTP/2 needs none) are left as they are.
+		_ = http.NewResponseController(w).EnableFullDuplex()
+		proxy.ServeHTTP(w, r)
+	}), nil
 }
 
 func (cfg *config) serveConfig(w http.ResponseWriter, r *http.Request) {

@@ -332,6 +332,79 @@ func TestSSEFlush(t *testing.T) {
 	}
 }
 
+// TestStreamedPostIsWhole repeats keyd's case over kept-alive connections: the
+// backend reads the whole request, then streams. One round seldom shows a race.
+func TestStreamedPostIsWhole(t *testing.T) {
+	const want = "data: one\n\ndata: two\n\n"
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: one\n\n")
+		w.(http.Flusher).Flush()
+		_, _ = io.WriteString(w, "data: two\n\n")
+	}))
+	defer backend.Close()
+	f := newFixture(t)
+	f.cfg.keyd = hostOf(backend)
+	h, _ := newMux(roleKeyd, f.cfg)
+	edge := httptest.NewServer(h)
+	defer edge.Close()
+	for i := 0; i < 2000; i++ {
+		resp, err := edge.Client().Post(edge.URL+"/v1/chat/completions", "application/json", strings.NewReader(`{}`))
+		if err != nil {
+			t.Fatalf("round %d: %v", i, err)
+		}
+		got, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil || string(got) != want {
+			t.Fatalf("round %d: %q, %v", i, got, err)
+		}
+	}
+}
+
+// TestEarlyReplyToUnreadBody: a backend that refuses a large upload without
+// reading it neither blocks the edge nor spoils the next request.
+func TestEarlyReplyToUnreadBody(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.ContentLength > 1<<20 {
+			w.WriteHeader(http.StatusRequestEntityTooLarge)
+			return
+		}
+		_, _ = io.Copy(w, r.Body)
+	}))
+	defer backend.Close()
+	f := newFixture(t)
+	f.cfg.keyd = hostOf(backend)
+	h, _ := newMux(roleKeyd, f.cfg)
+	edge := httptest.NewServer(h)
+	defer edge.Close()
+	client := edge.Client()
+	client.Timeout = 10 * time.Second
+	for i := 0; i < 20; i++ {
+		// The edge may close the connection under the upload, which the client
+		// can see as a write error; only a hang or a wrong status is a fault.
+		resp, err := client.Post(edge.URL+"/v1/chat/completions", "application/json", bytes.NewReader(make([]byte, 8<<20)))
+		if err == nil {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusRequestEntityTooLarge && resp.StatusCode != http.StatusBadGateway {
+				t.Fatalf("round %d: status %d", i, resp.StatusCode)
+			}
+		} else if os.IsTimeout(err) {
+			t.Fatalf("round %d: %v", i, err)
+		}
+		resp, err = client.Post(edge.URL+"/v1/chat/completions", "application/json", strings.NewReader("next"))
+		if err != nil {
+			t.Fatalf("round %d, next request: %v", i, err)
+		}
+		got, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if string(got) != "next" {
+			t.Fatalf("round %d, next request: %q", i, got)
+		}
+	}
+}
+
 // selfSigned returns a certificate for 127.0.0.1 and a pool trusting it.
 func selfSigned(t *testing.T) (tls.Certificate, *x509.CertPool) {
 	t.Helper()
