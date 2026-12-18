@@ -12,6 +12,7 @@ dest="${OB_DEST:-LunarLLMGateway}"
 if [ -z "${OB_NOSYNC:-}" ]; then
   rsync -a --delete \
     --exclude .git --exclude 'build/node_modules' --exclude 'build/smithers.db*' \
+    --exclude 'build/.smithers/' --exclude 'build/*.log' \
     --exclude 'run/' --exclude 'third_party/zkapi/target' --exclude 'third_party/zkapi/node_modules' \
     "$here/" "$host:$dest/"
 fi
