@@ -10,7 +10,9 @@
 # and writes run/deploy/lunar-onion.json (lunar.json with onion endpoints).
 # Onion keys, and so the addresses, are kept in run/onion/hs-*. Idempotent.
 # While it is up, lunar.json does not work for paid requests; undo everything
-# with scripts/onion-down.sh. The system Tor is used as a client, never touched.
+# with scripts/onion-down.sh (not stack-up.sh, whose serverd refuses to start
+# over unsettled onion leases). After a crash or a reboot run this again: it
+# settles what was open. The system Tor is used as a client, never touched.
 # Runs on orbital-one only: scripts/ob 'bash scripts/onion-up.sh'.
 #
 # Sourced (by onion-down.sh and e2e-tor.sh), it only defines the layout and
@@ -87,44 +89,84 @@ serverd_base() {
   tr '\0' '\n' < "/proc/$pid/cmdline" | sed -n '/^--openrouter-api-base$/{n;p;}'
 }
 
-# foreign_leases BASE: how many leases and key deletions in serverd's database
-# only another API base can settle. serverd refuses to start while there are
-# any (routes.rs ensure_key_sources_drained; same queries as
-# nullifier_store.rs key_source_backlog).
+# foreign_leases BASE: "N M": N leases and key deletions in serverd's database
+# that a serverd on BASE counts as another API base's, M of them recorded under
+# a base that is not our keyd (neither its loopback origin nor an onion). Same
+# queries as nullifier_store.rs key_source_backlog. A database that does not
+# exist, or of an earlier deployment (stack-up.sh wipes it), holds none.
 foreign_leases() {
-  python3 - "$RUN/zkapi/server.db" "$1" <<'PY'
-import sqlite3, sys, time
-db = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
-args = {"now": int(time.time()), "base": sys.argv[2]}
-print(sum(db.execute(sql, args).fetchone()[0] for sql in (
-    "SELECT COUNT(*) FROM openrouter_leases"
+  if [ ! -s "$RUN/zkapi/server.db" ] \
+    || [ "$(cat "$RUN/zkapi/deployment.sha" 2>/dev/null)" != "$(sha256sum "$RUN/deploy/trusted.json" 2>/dev/null | cut -d' ' -f1)" ]; then
+    echo "0 0"
+    return 0
+  fi
+  python3 - "$RUN/zkapi/server.db" "$1" "$LOOPBACK_KEYD_BASE" <<'PY'
+import re, sqlite3, sys, time
+path, base, loopback = sys.argv[1:]
+db = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=10)
+args = {"now": int(time.time()), "base": base}
+total = unknown = 0
+for sql in (
+    "SELECT key_source_identity, COUNT(*) FROM openrouter_leases"
     " WHERE status IN ('active', 'retiring', 'disabled', 'revoking')"
     " AND COALESCE(delivered, 1) != 0 AND charge_basis IS NULL"
     " AND (settlement_deadline_at IS NULL OR settlement_deadline_at > :now)"
-    " AND key_source_identity != :base",
-    "SELECT COUNT(*) FROM provider_key_cleanup AS c JOIN openrouter_leases AS l"
+    " AND key_source_identity != :base GROUP BY 1",
+    "SELECT l.key_source_identity, COUNT(*) FROM provider_key_cleanup AS c JOIN openrouter_leases AS l"
     " ON l.client_request_id = c.client_request_id"
-    " WHERE l.expires_at > :now AND l.key_source_identity != :base",
-)))
+    " WHERE l.expires_at > :now AND l.key_source_identity != :base GROUP BY 1",
+):
+    for identity, n in db.execute(sql, args):
+        total += n
+        if identity != loopback and not re.fullmatch(r"https://[a-z2-7]{56}\.onion", identity):
+            unknown += n
+print(total, unknown)
 PY
 }
 
-# drain_leases BASE: before serverd moves to BASE, wait until the running one
-# has settled the leases it issued on another base (at most the lease TTL plus
-# settlement; normally there are none).
-drain_leases() {
+# serverd refuses to start while its database holds unsettled leases issued
+# under another API base (routes.rs ensure_key_sources_drained), because in
+# general that base cannot measure their usage. Here the loopback base and the
+# onion base are two addresses of one keyd (same keys, same management key),
+# and serverd settles any lease by its key hash at the base it runs on
+# (processor_v2.rs settle_openrouter_lease). So a serverd on either base
+# measures and charges the leases of both, and the base switches below pass
+# upstream's override for "a source that still serves those leases at a new
+# URL". That needs no drain, and works with serverd crashed or stopped too.
+# scripts/stack-up.sh does not pass it: run alone over unsettled onion leases,
+# its serverd refuses to start, and either onion script recovers from that.
+
+# can_switch BASE: no unsettled lease is of a base that is not our keyd.
+can_switch() {
+  local n unknown
+  read -r n unknown < <(foreign_leases "$1") || { echo "[onion] cannot read serverd's leases" >&2; return 1; }
+  if [ "$unknown" != 0 ]; then
+    echo "[onion] $unknown unsettled lease(s) belong to an API base that is not our keyd; not switching serverd" >&2
+    return 1
+  fi
+  [ "$n" = 0 ] || echo "[onion] serverd takes over $n unsettled lease(s) issued under keyd's other address"
+}
+
+# loopback_stack_up: scripts/stack-up.sh, its serverd on the loopback base
+# even when the database holds unsettled onion leases.
+loopback_stack_up() {
+  can_switch "$LOOPBACK_KEYD_BASE" || return 1
+  ZKAPI_ALLOW_KEY_SOURCE_SWITCH=true bash "$ROOT/scripts/stack-up.sh"
+}
+
+# wait_settled BASE: until every lease of another base is settled (at most the
+# lease TTL plus settlement). From then on serverd starts on BASE without the
+# override, so also through scripts/stack-up.sh alone.
+wait_settled() {
   local deadline=$((SECONDS + LEASE_TTL + 120)) n told=
-  our_pid serverd >/dev/null || return 0
-  # A database of an earlier deployment: stack-up.sh wipes it.
-  [ "$(cat "$RUN/zkapi/deployment.sha" 2>/dev/null)" = "$(sha256sum "$RUN/deploy/trusted.json" | cut -d' ' -f1)" ] || return 0
   while :; do
-    n=$(foreign_leases "$1") || return 1
+    read -r n _ < <(foreign_leases "$1") || return 1
     [ "$n" != 0 ] || return 0
     if [ "$SECONDS" -ge "$deadline" ]; then
-      echo "[onion] $n unsettled lease(s) of serverd's current base remain; not switching it to $1" >&2
+      echo "[onion] $n lease(s) of serverd's other base are still unsettled" >&2
       return 1
     fi
-    [ -n "$told" ] || echo "[onion] waiting for serverd to settle $n lease(s) before its base changes"
+    [ -n "$told" ] || echo "[onion] waiting for serverd to settle $n onion lease(s)"
     told=1
     sleep 3
   done
@@ -191,7 +233,7 @@ die() { echo "[onion-up] error: $*" >&2; exit 1; }
 
 case "${1:-}" in
   '') ;;
-  -h|--help) sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+  -h|--help) sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
   *) echo "usage: onion-up.sh" >&2; exit 2 ;;
 esac
 [ "$(uname -s)" = Linux ] || die "runs on orbital-one only (scripts/ob 'bash scripts/onion-up.sh')"
@@ -209,8 +251,7 @@ log "build-zkapi (log: run/logs/onion-build.log)"
 bash "$ROOT/scripts/build-zkapi.sh" > "$LOGS/onion-build.log" 2>&1 \
   || { tail -n 30 "$LOGS/onion-build.log" >&2; die "build-zkapi.sh failed"; }
 bash "$ROOT/scripts/chain-up.sh"
-drain_leases "$LOOPBACK_KEYD_BASE" || die "serverd cannot leave its onion base yet; run onion-up.sh again in a few minutes"
-bash "$ROOT/scripts/stack-up.sh"
+loopback_stack_up || die "stack-up.sh failed"
 (cd "$ROOT" && go build -o "$BIN/.lunar-verify.new" ./cmd/lunar-verify) || die "go build ./cmd/lunar-verify failed"
 if cmp -s "$BIN/.lunar-verify.new" "$BIN/lunar-verify"; then
   rm -f "$BIN/.lunar-verify.new"
@@ -426,7 +467,7 @@ start onion-shim h_shim 30 - python3 "$ONION_SHIM" "$H_KEYD" "$ONION_SHIM_PORT" 
 code=$(shim_curl -w '%{http_connect}' "https://$H_SERVER/health" || true)
 [ "$code" = 403 ] || die "the CONNECT shim answered $code for another host, want 403"
 
-drain_leases "$ONION_KEYD_BASE" || die "serverd cannot leave its loopback base yet; run onion-up.sh again in a few minutes"
+can_switch "$ONION_KEYD_BASE" || die "serverd stays on its loopback base"
 pid=$(our_pid serverd) || die "serverd is not running after stack-up.sh"
 mapfile -d '' -t argv < "/proc/$pid/cmdline"
 found=0
@@ -450,7 +491,7 @@ printf '\n[onion-up] start %s (onion base)\n' "$(date -u +%FT%TZ)" >> "$LOGS/ser
   . "$SECRETS/serverd.env"
   set +a
   exec setsid nohup env -u NO_PROXY -u no_proxy -u https_proxy RUST_LOG=info \
-    ZKAPI_REQUEST_LIMIT_MAX_USD_MICROS="$ZKAPI_REQUEST_LIMIT_MAX_USD_MICROS" SSL_CERT_FILE="$CA/ca.crt" \
+    ZKAPI_ALLOW_KEY_SOURCE_SWITCH=true ZKAPI_REQUEST_LIMIT_MAX_USD_MICROS="$ZKAPI_REQUEST_LIMIT_MAX_USD_MICROS" SSL_CERT_FILE="$CA/ca.crt" \
     HTTPS_PROXY="http://127.0.0.1:$ONION_SHIM_PORT" "${argv[@]}" >> "$LOGS/serverd.log" 2>&1 < /dev/null
 ) &
 pid=$!
@@ -479,4 +520,4 @@ log "  server  https://$H_SERVER"
 log "  keyd    https://$H_KEYD"
 log "  try: curl --socks5-hostname $ONION_SOCKS --cacert run/ca/ca.crt https://$H_SERVER/config.json"
 log "clients use run/deploy/lunar-onion.json; run/deploy/lunar.json (loopback) does not work for"
-log "paid requests until scripts/onion-down.sh or scripts/stack-up.sh puts serverd's base back"
+log "paid requests until scripts/onion-down.sh puts serverd's base back; if serverd stops, run onion-up.sh again"

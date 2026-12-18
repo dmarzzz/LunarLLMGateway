@@ -4,9 +4,10 @@
 # against keyd's onion (and a negative control), stock lunarproxy with
 # --transport tor and our zkapi-clientd with relay tor:// and
 # run/deploy/lunar-onion.json, a deposit, one first chat (proof, lease and
-# inference over Tor) and three follow-ups with their latency, and the exact
-# settlement of this run's leases. A sampler records every connection of the
-# client processes: they may only use the SOCKS port and each other.
+# inference over Tor) and three follow-ups with their latency, then serverd
+# killed and recovered by onion-up.sh, and the exact settlement of this run's
+# leases. A sampler records every connection of the client processes: they may
+# only use the SOCKS port and each other.
 # Prints a check | result | detail table; exits non-zero on any FAIL.
 # Ports: 18740 (lunarproxy), 18741 (clientd), 18742 (walletd). SOCKS: the box's
 # system Tor (127.0.0.1:9050), else ours (18756); E2E_TOR_SOCKS overrides it.
@@ -466,6 +467,22 @@ if out=$(python3 "$CLIENT" keyd-usage --snapshot "$RESULTS/keyd_watch.json" --se
   pass keyd-usage "$(jq -r '"\(.leases) lease key(s) of this run, usage $\(.usage_usd)"' <<<"$out")"
 else
   stop keyd-usage "$(cat "$RESULTS/keyd-usage.err")"
+fi
+# serverd dies with this run's leases open, and only onion-up.sh is run again:
+# it must come back, and the exact settlement below must still hold.
+read -r open_leases _ < <(foreign_leases "$LOOPBACK_KEYD_BASE")
+if [ "$open_leases" = 0 ]; then
+  fail restart "no onion lease is open, so a restart would show nothing"
+else
+  serverd_pid=$(our_pid serverd)
+  kill -KILL "$serverd_pid"
+  e2e_log "killed serverd ($serverd_pid) with $open_leases onion lease(s) open; running onion-up.sh"
+  if bash "$ROOT/scripts/onion-up.sh" > "$RESULTS/restart.log" 2>&1; then
+    pass restart "serverd killed with $open_leases lease(s) open; onion-up.sh brought it back on the onion base"
+  else
+    tail -n 20 "$RESULTS/restart.log" >&2
+    stop restart "onion-up.sh did not recover (run/e2e-tor/results/restart.log)"
+  fi
 fi
 e2e_log "waiting for settlement (up to 600s)"
 settled() {
