@@ -28,6 +28,7 @@ status codes, counts, lengths and the model name.
 import argparse
 import json
 import os
+import re
 import sqlite3
 import sys
 import time
@@ -60,6 +61,20 @@ def done(result, ok, reason=""):
         sys.exit(1)
 
 
+def error_code(resp):
+    """": CODE" of a JSON error body, which says which leg failed; "" when
+    there is none. Never the message, and nothing that is not a plain word."""
+    body = resp if isinstance(resp, bytes) else resp.read()
+    try:
+        error = json.loads(body)["error"]
+        code = error.get("code") or error.get("type") or ""
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return ""
+    if not isinstance(code, str) or not re.fullmatch(r"[a-z0-9_]{1,64}", code):
+        return ""
+    return f": {code}"
+
+
 def canary():
     value = os.environ.get("E2E_CANARY", "")
     if not value.startswith("e2e-") or len(value) < 20:
@@ -80,7 +95,7 @@ def cmd_chat(args):
     )
     result = {"check": "chat", "status": status}
     if status != 200:
-        done(result, False, f"chat status {status}")
+        done(result, False, f"chat status {status}{error_code(resp)}")
     body = json.loads(resp.read())
     choices = body.get("choices") or []
     content = ((choices[0].get("message") or {}).get("content") or "") if choices else ""
@@ -101,7 +116,7 @@ def cmd_stream(args):
     )
     result = {"check": "stream", "status": status}
     if status != 200:
-        done(result, False, f"stream status {status}")
+        done(result, False, f"stream status {status}{error_code(resp)}")
     chunks = deltas = 0
     done_seen = False
     model = ""

@@ -206,6 +206,8 @@ What to expect:
   proof, key and Tor circuit, so its first answer is slow as well.
 - The model costs $0.05 per million input tokens and $0.10 per million output
   tokens, at a fixed $3000 per ETH.
+- An answer is at most 1024 tokens long, even if you ask for more with
+  `max_tokens`.
 - One key can spend at most 0.00005 ETH. A request that could cost more, for
   example with a huge `max_tokens`, gets a 402 error and costs nothing.
 - Requests that continue a conversation within 60 seconds can share a key, so the
@@ -270,4 +272,6 @@ that helps only on a public chain.
 | the manifest `does not match` | the operator made a new deployment or new onion addresses. Get the new files and start with a new `--config-dir`. Balances do not move to a new deployment |
 | `tor is not reachable` | Tor is not running, or not on the `--tor-addr` port |
 | HTTP 402 | the request could cost more than the key's cap. Lower `max_tokens` |
+| HTTP 502 with code `upstream_error` | a read of the gateway or its chain failed before your question was sent. Nothing was charged. Send it again |
+| HTTP 502 with code `inference_transport_failed` | the connection to the model broke. If your question had already been sent, it may have been charged. It is never sent twice by itself |
 | no connection to the onions | check the [gateway's status](OPERATING.md#status) with the operator |
