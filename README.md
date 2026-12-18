@@ -1,18 +1,41 @@
 # LunarLLMGateway
 
-LunarLLMGateway is a self-hosted LLM endpoint that people pay for privately.
-They reach it over Tor with an unmodified
-[lunarproxy](https://github.com/vbuterin/lunarproxy) and pay from a private ETH
-balance in a [zkAPI](https://github.com/ethereum/zkapi) vault. The payment proof
-does not tell the operator which deposit it spends. It is built to run inside a
-TEE, so that users can check which code handles their prompts.
+**The lunar way to serve LLM inference. Put it in front of your GPUs, set a
+price, and get paid per request without asking who anyone is.**
 
-**Status, 2026-12-18.** It runs as a prototype on one ordinary machine,
-orbital-one, with a local test chain and **no TEE**. The files to run it on
-Phala exist, but nothing has run there yet. **Use test money only, and send no
-prompt that the operator may not read.**
+LunarLLMGateway is a gateway for a model you already serve with Ollama, vLLM or
+anything else that speaks the OpenAI API. It adds private payments through
+[zkAPI](https://github.com/ethereum/zkapi): users deposit ETH once, and each
+request then carries a zero-knowledge proof that a deposit covers it, without
+saying which one. There are no accounts and no cards. Users reach your model over
+Tor with an unmodified [lunarproxy](https://github.com/vbuterin/lunarproxy), and
+their apps see a normal OpenAI-style endpoint.
 
-## Example
+It is built to run inside a TEE, so that users can check which code handles their
+prompts.
+
+**Status, 2026-12-18.** This is a prototype, for **test money only**. The whole
+path from deposit to paid answer works over Tor on one GPU machine, with Ollama
+and a local test chain. That machine is **not a TEE**, so its operator can read
+prompts. The files to run it in a TEE on Phala, with vLLM, exist but have not run
+yet.
+
+## Put it in front of your model
+
+Point `deploy/local/keyd.json` at your model server and set your prices:
+
+```json
+"upstream_base": "http://127.0.0.1:11434/v1",
+"prices": {
+  "qwen2.5:7b": {"input_usd_per_mtok": 0.05, "output_usd_per_mtok": 0.1}
+},
+"tiers": {"qwen2.5:7b": 1}
+```
+
+[docs/OPERATING.md](docs/OPERATING.md) has the rest: the tools to install, how to
+start it, and what to hand to users.
+
+## What a paid request looks like
 
 A user deposits 1 test ETH and asks one question:
 
@@ -35,16 +58,18 @@ seconds and the next two 11 and 30 seconds. Four short requests cost 7 gwei, or
 
 | who | sees | does not see |
 |---|---|---|
-| your own machine | everything. lunarproxy prints the start of every prompt | |
-| your network provider | that you use Tor | the gateway, prompts |
-| the operator, prototype | **prompts and answers, if they look**: they control the machine. Also time, model, size and cost of each request, and which requests share a key | which deposit paid; your IP address, when you come over Tor |
+| the user's own machine | everything. lunarproxy prints the start of every prompt | |
+| the user's network provider | that they use Tor | the gateway, prompts |
+| the operator, prototype | **prompts and answers, if they look**: they control the machine. Also time, model, size and cost of each request, and which requests share a key | which deposit paid; the user's IP address, when they come over Tor |
 | the operator, on Phala (planned) | time, model, size and cost | prompts and answers, if everything in the next table holds |
-| anyone who reads the chain | the deposit, and the withdrawal with its amount and destination | what you asked |
+| anyone who reads the chain | the deposit, and the withdrawal with its amount and destination | what was asked |
 
-Payments are private only among the people who use the same vault. If you are
-the only depositor, the operator knows that every request is yours.
+Payments are private only among the people who use the same vault. If there is
+one depositor, the operator knows that every request is theirs. A withdrawal also
+gives something away: deposit minus payout is what that user spent in total, and
+the operator can compare it with the costs it has logged.
 
-### What you trust
+### What users trust
 
 | what | why it matters |
 |---|---|
