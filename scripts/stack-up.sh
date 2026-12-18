@@ -305,9 +305,15 @@ start keyd h_keyd "$READY_TIMEOUT" "$SECRETS/keyd.env" - \
   --state-dir "$RUN/keyd"
 
 # (6) serverd in direct key mode against keyd. The API base has no /v1:
-# serverd appends /v1/keys itself.
-start serverd h_serverd "$READY_TIMEOUT" "$SECRETS/zkapi.env:$SECRETS/serverd.env" - \
+# serverd appends /v1/keys itself and hands out {base}/v1 as every lease's
+# inference base, which the client checks against the manifest's
+# openrouter_inference_base (https://127.0.0.1:$KEYD_TLS_PORT/v1). So the base
+# is keyd's TLS origin on the edge (which routes /v1/keys* to keyd), and
+# serverd trusts the local CA through SSL_CERT_FILE (reqwest's native-tls
+# backend reads it through OpenSSL's default verify paths).
+start serverd h_serverd "$READY_TIMEOUT" "$SECRETS/zkapi.env:$SECRETS/serverd.env" "$CA/ca.crt" \
   env RUST_LOG=info ZKAPI_REQUEST_LIMIT_MAX_USD_MICROS="$ZKAPI_REQUEST_LIMIT_MAX_USD_MICROS" \
+  SSL_CERT_FILE="$CA/ca.crt" \
   "$BIN/zkapi" --protocol-version 2 --chain-id "$CHAIN_ID" --contract-address "$VAULT" \
   --request-charge-cap "$REQUEST_CHARGE_CAP" --proof-setup-dir "$ZKAPI_PROOF_SETUP_DIR" \
   serverd --listen "127.0.0.1:$SERVERD_PORT" --indexer-url "http://127.0.0.1:$INDEXER_PORT" \
@@ -316,7 +322,7 @@ start serverd h_serverd "$READY_TIMEOUT" "$SECRETS/zkapi.env:$SECRETS/serverd.en
   --openrouter-lease-ttl-seconds "$LEASE_TTL" --openrouter-settlement-grace-seconds "$SETTLEMENT_GRACE" \
   --openrouter-settlement-deadline-seconds "$SETTLEMENT_DEADLINE" \
   --deployment "$DEPLOY/trusted.json" --db-path "$ZK/server.db" \
-  --openrouter-api-base "http://127.0.0.1:$KEYD_PORT"
+  --openrouter-api-base "https://127.0.0.1:$KEYD_TLS_PORT"
 
 # (7) attest, mock backend, bound to the manifest and the edge's TLS key.
 start attest h_attest "$READY_TIMEOUT" - - \
