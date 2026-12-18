@@ -34,8 +34,9 @@ proof does not say which one.
 
 ## Put it in front of your model
 
-**1.** Get the code. The box with the GPUs needs the
-[toolchain](docs/BUILD.md#box-toolchain), Tor and a model server.
+**1.** Get the code. The box with the GPUs runs Linux and needs the
+[toolchain](docs/BUILD.md#box-toolchain), Tor and a model server. We have only done
+this on one box so far, so please open an issue if yours gets stuck.
 
 ```sh
 git clone https://github.com/dmarzzz/LunarLLMGateway.git
