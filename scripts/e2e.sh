@@ -333,19 +333,26 @@ fi
 
 # (8) No prompt logging: the canary is in no file under run/ but lunarproxy's
 # own transcript. A control file first proves the scan finds it.
+# A file that cannot be read was not checked: any scan error other than a file
+# that vanished meanwhile (a temporary of the live stack) is kept in scan_errs.
+SCAN_ERR=$RESULTS/scan.err
 scan() {
-  find "$RUN" -path "$LP_SRC" -prune -o -type f -print0 \
-    | xargs -0 -r grep -laF -e "$CANARY" -- 2>/dev/null | grep -vxF "$TRANSCRIPT" || true
+  LC_ALL=C find "$RUN" -path "$LP_SRC" -prune -o -type f -print0 2>> "$SCAN_ERR" \
+    | LC_ALL=C xargs -0 -r grep -laF -e "$CANARY" -- 2>> "$SCAN_ERR" | grep -vxF "$TRANSCRIPT" || true
 }
+: > "$SCAN_ERR"
 printf 'control %s\n' "$CANARY" > "$E2E/canary-control"
 control=$(scan)
 rm -f "$E2E/canary-control"
 kill_own
 hits=$(scan)
+scan_errs=$(grep -v ': No such file or directory$' "$SCAN_ERR" || true)
 if [ "${#CANARY}" -lt 40 ] || [ "$control" != "$E2E/canary-control" ]; then
   fail no-prompt-logging "the scan does not find a planted canary; it proves nothing"
 elif [ -n "$hits" ]; then
   fail no-prompt-logging "canary found in: $(tr '\n' ' ' <<<"$hits")"
+elif [ -n "$scan_errs" ]; then
+  fail no-prompt-logging "not every file was scanned: $(head -n 3 <<<"$scan_errs" | tr '\n' ' ')"
 else
   pass no-prompt-logging "canary ${CANARY:0:12}… (in the reply, stream and refused prompts) in no file under run/ (transcript excluded; $(grep -c -F -e "$CANARY" "$TRANSCRIPT" || true) transcript hits)"
 fi

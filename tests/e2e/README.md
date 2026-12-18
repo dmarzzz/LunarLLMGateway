@@ -28,7 +28,7 @@ A second run (`OB_NOSYNC=1 scripts/ob 'bash scripts/e2e.sh'`) repeats it.
 | `balance-delta` | the wallet's settled session events sum to the same charge, and `B0 - B1` (wallet balance before and after, gwei) equals it exactly. |
 | `withdraw-drill` | `zkapi-clientd withdraw --to <fresh address> --fees wallet`, then `--approve <quote>`: the fresh address receives exactly the private balance left after settlement (`B1` gwei). SKIP only when the CLI has no `--approve` option; any failure after that, the quote included, is a FAIL. |
 | `host-untouched` | the `lunarproxy-direct` and `lunarproxy-ollama` user services have the same main PIDs before and after. |
-| `no-prompt-logging` | after everything stopped, no file under `run/` (the lunarproxy clone excluded) holds the canary that the reply, stream and refused prompts carried, except lunarproxy's own transcript `run/e2e/transcript.log`. A planted control file first proves the scan finds it. |
+| `no-prompt-logging` | after everything stopped, no file under `run/` (the lunarproxy clone excluded) holds the canary that the reply, stream and refused prompts carried, except lunarproxy's own transcript `run/e2e/transcript.log`. A planted control file first proves the scan finds it, and a file the scan cannot read is a FAIL. |
 
 The request and response bodies are never written to disk by the e2e client
 (`scripts/lib/e2e_client.py`); results carry status codes, counts and the model.
