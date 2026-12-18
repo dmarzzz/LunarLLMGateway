@@ -54,9 +54,9 @@ A user has deposited 1 test ETH and asks one question:
    `qwen2.5:7b` and adds the cost to the key.
 4. The server settles the key, and the private balance drops by the cost.
 
-In our last test over Tor the deposit took 16 minutes, the first answer 46
-seconds and the next two 11 and 30 seconds. Four short requests cost 7 gwei, or
-0.000000007 ETH.
+In our last test over Tor the deposit took 14 minutes and the first answer 65
+seconds. Two more in the same conversation took 9 seconds each, and a new
+conversation 51 seconds. The four short requests cost 7 gwei, or 0.000000007 ETH.
 
 ## Put it in front of your model
 

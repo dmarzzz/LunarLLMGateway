@@ -202,7 +202,7 @@ model `qwen2.5:7b`.
 
 What to expect:
 
-- The first answer takes about 45 seconds over Tor. A new conversation gets a new
+- The first answer takes about a minute over Tor. A new conversation gets a new
   proof, key and Tor circuit, so its first answer is slow as well.
 - The model costs $0.05 per million input tokens and $0.10 per million output
   tokens, at a fixed $3000 per ETH.
