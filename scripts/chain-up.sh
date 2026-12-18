@@ -181,6 +181,10 @@ printf '%s\n' "$PRICE_FEED" > "$DEPLOY/price-feed.addr"
 # runtime from "out/" relative to demo/contracts, so the artifacts and their
 # cache stay in the fork's (gitignored) demo/contracts/{out,cache}, where every
 # ob sync wipes both together; the broadcast log goes under run/.
+#
+# OWNER and TREASURY are the fresh operator address. Deploy.s.sol would default
+# to published test accounts, and anyone can sign for those and send it through
+# the public RPC: pause() stops deposits, setTreasury() moves the payouts.
 log "deploying the zkAPI contracts (Deploy.s.sol)"
 mkdir -p "$Z/.demo"
 (
@@ -188,7 +192,7 @@ mkdir -p "$Z/.demo"
   export PRIVATE_KEY=$DEPLOYER_KEY OUTPUT_PATH=$DEMO_OUT CHAIN_ID GASLESS \
     STATE_SIGNING_KEY_X STATE_SIGNING_KEY_Y CLEARANCE_SIGNING_KEY_X CLEARANCE_SIGNING_KEY_Y \
     REQUEST_CHARGE_CAP MIN_DEPOSIT CHALLENGE_PERIOD_SECONDS NOTE_TTL_SECONDS MAX_PAUSE_DURATION_SECONDS \
-    FOUNDRY_BROADCAST=$FOUNDRY/broadcast
+    FOUNDRY_BROADCAST=$FOUNDRY/broadcast OWNER=$OPERATOR TREASURY=$OPERATOR
   # forge script compiles only its own imports; the Poseidon runtime artifact
   # it deploys from comes from the full build.
   forge build
@@ -231,6 +235,10 @@ node "$Z/scripts/deployment-profile.mjs" "${profile_args[@]}" --format clientd \
 addr=$(json "$DEPLOY/lunar.json.tmp" 'j.contract_address')
 code=$(cast code "$addr" --rpc-url "$RPC")
 [ -n "$code" ] && [ "$code" != 0x ] || die "no code at the vault address $addr"
+for role in owner treasury; do
+  [ "$(cast call "$addr" "$role()(address)" --rpc-url "$RPC")" = "$(cast to-check-sum-address "$OPERATOR")" ] \
+    || die "the vault's $role is not the operator address"
+done
 
 # clientd accepts the manifest, and refuses a copy with a corrupted chain ID.
 # zkapi-clientd has no offline validating command (config --status needs a

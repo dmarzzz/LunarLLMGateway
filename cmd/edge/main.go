@@ -2,7 +2,8 @@
 // (the public origins the deployment manifest pins), each routing a fixed set
 // of paths to a plain-HTTP loopback backend or to static content.
 //
-//	rpc      (rpc_url)                   POST /                -> anvil
+//	rpc      (rpc_url)                   POST /                -> anvil, only the
+//	                                     methods in rpcMethods (rpc.go)
 //	server   (protocol_server_url)       /health, /v1/attestation, /v2/*  -> serverd
 //	                                     /v1/tree/*            -> indexer
 //	                                     /config.json          <- the public manifest
@@ -227,7 +228,7 @@ func newMux(role string, cfg *config) (http.Handler, error) {
 		if err != nil {
 			return nil, err
 		}
-		mux.Handle("POST /{$}", anvil)
+		mux.Handle("POST /{$}", allowRPC(anvil))
 		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path == "/" {
 				w.Header().Set("Allow", http.MethodPost)

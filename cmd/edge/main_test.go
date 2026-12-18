@@ -179,6 +179,137 @@ func TestRouting(t *testing.T) {
 	}
 }
 
+// rpcNode is a JSON-RPC backend that records every body and header it gets.
+type rpcNode struct {
+	bodies  []string
+	headers []http.Header
+}
+
+func (n *rpcNode) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	body, _ := io.ReadAll(r.Body)
+	n.bodies = append(n.bodies, string(body))
+	n.headers = append(n.headers, r.Header)
+	_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":1,"result":"0x7a69"}`)
+}
+
+func rpcFixture(t *testing.T) (http.Handler, *rpcNode) {
+	t.Helper()
+	node := &rpcNode{}
+	backend := httptest.NewServer(node)
+	t.Cleanup(backend.Close)
+	f := newFixture(t)
+	f.cfg.anvil = hostOf(backend)
+	h, err := newMux(roleRPC, f.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return h, node
+}
+
+func postRPC(h http.Handler, body string) *httptest.ResponseRecorder {
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/", strings.NewReader(body)))
+	return rec
+}
+
+// TestRPCRefused: none of these bodies reaches the node.
+func TestRPCRefused(t *testing.T) {
+	call := func(method string) string {
+		return `{"jsonrpc":"2.0","id":7,"method":"` + method + `","params":[]}`
+	}
+	many := "[" + strings.Repeat(call("eth_chainId")+",", maxRPCBatch) + call("eth_chainId") + "]"
+	cases := []struct {
+		name, body string
+		code       int
+		id         string
+	}{
+		{"mixed batch", "[" + call("eth_chainId") + "," + call("anvil_reset") + "]", rpcMethodNotFound, "null"},
+		{"mixed batch, refused first", "[" + call("evm_mine") + "," + call("eth_chainId") + "]", rpcMethodNotFound, "null"},
+		{"nested batch", "[[" + call("anvil_reset") + "]]", rpcInvalidRequest, "null"},
+		{"empty batch", "[]", rpcInvalidRequest, "null"},
+		{"large batch", many, rpcInvalidRequest, "null"},
+		{"duplicate key", `{"jsonrpc":"2.0","id":7,"method":"eth_chainId","method":"anvil_reset"}`, rpcMethodNotFound, "7"},
+		{"case-folded key", `{"jsonrpc":"2.0","id":7,"method":"eth_chainId","Method":"anvil_reset"}`, rpcMethodNotFound, "7"},
+		{"escaped name", `{"jsonrpc":"2.0","id":7,"method":"\u0061nvil_reset"}`, rpcMethodNotFound, "7"},
+		{"no method", `{"jsonrpc":"2.0","id":7}`, rpcInvalidRequest, "null"},
+		{"method of another type", `{"jsonrpc":"2.0","id":7,"method":["eth_chainId"]}`, rpcInvalidRequest, "null"},
+		{"object id", `{"jsonrpc":"2.0","id":{"method":"anvil_reset"},"method":"eth_chainId"}`, rpcInvalidRequest, "null"},
+		{"string params", `{"jsonrpc":"2.0","id":7,"method":"eth_chainId","params":"x"}`, rpcInvalidRequest, "null"},
+		{"second value", call("eth_chainId") + call("anvil_reset"), rpcParseError, "null"},
+		{"not JSON", "anvil_reset", rpcParseError, "null"},
+		{"empty", "", rpcParseError, "null"},
+		{"null", "null", rpcInvalidRequest, "null"},
+	}
+	for _, m := range []string{"anvil_setCode", "anvil_setStorageAt", "anvil_reset", "anvil_nodeInfo",
+		"anvil_impersonateAccount", "evm_mine", "evm_revert", "hardhat_setCode", "hardhat_reset",
+		"debug_traceCall", "eth_sendTransaction", "eth_sendUnsignedTransaction", "eth_sign",
+		"eth_accounts", "personal_sign", "txpool_content", "ETH_CHAINID", "eth_chainId ", "eth_unknown"} {
+		cases = append(cases, struct {
+			name, body string
+			code       int
+			id         string
+		}{m, call(m), rpcMethodNotFound, "7"})
+	}
+	h, node := rpcFixture(t)
+	for _, c := range cases {
+		rec := postRPC(h, c.body)
+		var got struct {
+			Version string          `json:"jsonrpc"`
+			ID      json.RawMessage `json:"id"`
+			Result  json.RawMessage `json:"result"`
+			Error   rpcError        `json:"error"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+			t.Errorf("%s: %v in %q", c.name, err, rec.Body.String())
+			continue
+		}
+		if rec.Code != 200 || got.Version != "2.0" || got.Error.Code != c.code || string(got.ID) != c.id || got.Result != nil {
+			t.Errorf("%s: %d %q, want error %d with id %s", c.name, rec.Code, rec.Body.String(), c.code, c.id)
+		}
+	}
+	big := `{"jsonrpc":"2.0","id":1,"method":"eth_call","params":["` + strings.Repeat("a", maxRPCBody) + `"]}`
+	if rec := postRPC(h, big); rec.Code != http.StatusRequestEntityTooLarge {
+		t.Errorf("large body: %d", rec.Code)
+	}
+	if len(node.bodies) != 0 {
+		t.Errorf("the node got %q", node.bodies)
+	}
+}
+
+// TestRPCForwarded: the node gets the calls re-encoded, with one key of each
+// kind and none of the caller's headers.
+func TestRPCForwarded(t *testing.T) {
+	h, node := rpcFixture(t)
+	for _, c := range []struct{ body, want string }{
+		{`{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]}`,
+			`{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]}`},
+		{`{"METHOD":"anvil_reset","method":"eth_call","extra":1,"jsonrpc":"2.0","id":"a","params":[{"to":"0x1"},"latest"]}`,
+			`{"jsonrpc":"2.0","id":"a","method":"eth_call","params":[{"to":"0x1"},"latest"]}`},
+		{` [{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber"}, {"jsonrpc":"2.0","id":2,"method":"eth_sendRawTransaction","params":["0x02"]}]`,
+			`[{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber"},{"jsonrpc":"2.0","id":2,"method":"eth_sendRawTransaction","params":["0x02"]}]`},
+	} {
+		node.bodies, node.headers = nil, nil
+		req := httptest.NewRequest("POST", "/?x=1", strings.NewReader(c.body))
+		req.Header.Set("Connection", "Upgrade")
+		req.Header.Set("Upgrade", "websocket")
+		req.Header.Set("Cookie", "a=b")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != 200 || !strings.Contains(rec.Body.String(), "0x7a69") {
+			t.Errorf("%s: %d %q", c.body, rec.Code, rec.Body.String())
+		}
+		if len(node.bodies) != 1 || node.bodies[0] != c.want {
+			t.Errorf("the node got %q, want %q", node.bodies, c.want)
+			continue
+		}
+		for _, k := range []string{"Upgrade", "Connection", "Cookie"} {
+			if v := node.headers[0].Get(k); v != "" {
+				t.Errorf("header %s = %q reached the node", k, v)
+			}
+		}
+	}
+}
+
 func TestVerifierHealth(t *testing.T) {
 	f := newFixture(t)
 	h, _ := newMux(roleVerifier, f.cfg)

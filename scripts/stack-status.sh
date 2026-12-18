@@ -117,6 +117,11 @@ if rpc_chain "https://127.0.0.1:$RPC_TLS_PORT" --cacert "$CA"; then
 else
   line 1 edge:rpc "https://127.0.0.1:$RPC_TLS_PORT eth_chainId failed ($edge_pid)"
 fi
+# The public RPC refuses anvil's admin calls (this one only reads).
+code=$(fetch "https://127.0.0.1:$RPC_TLS_PORT" --cacert "$CA" -H 'content-type: application/json' \
+  --data '{"jsonrpc":"2.0","id":1,"method":"anvil_nodeInfo","params":[]}')
+[ "$code" = 200 ] && jq -e '.error.code == -32601 and (has("result") | not)' "$TMP" >/dev/null 2>&1 && rc=0 || rc=1
+line "$rc" edge:rpc-admin "https://127.0.0.1:$RPC_TLS_PORT refuses anvil_nodeInfo ($edge_pid)"
 
 if [ "$bad" = 0 ]; then
   echo "[stack-status] all components healthy"
