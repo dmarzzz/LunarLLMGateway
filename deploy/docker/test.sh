@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# test.sh: tests of sidecar.sh, zkapi-run.sh and the inline commands and health
-# checks of deploy/phala/compose.yml, without Docker and without Tor. Each
-# service program is a stub that prints its arguments; `zkapi db init` also
-# runs for real when run/bin/zkapi is there.
+# test.sh: tests of sidecar.sh, zkapi-run.sh, verify-images.sh and the inline
+# commands and health checks of deploy/phala/compose.yml, without Docker and
+# without Tor. Each service program is a stub that prints its arguments; `zkapi
+# db init` and zkapi-challenged also run for real when run/bin has them.
 #   scripts/ob 'bash deploy/docker/test.sh'
 # TEST_SH="busybox sh" runs the scripts in another shell than sh.
 set -euo pipefail
@@ -44,6 +44,8 @@ chmod +x "$T/bin/"*
 
 APP_ID=0123456789abcdef0123456789abcdef01234567
 VAULT=0x00000000000000000000000000000000000000aA
+SENDER_A=0x00000000000000000000000000000000000000a1
+SENDER_B=0x00000000000000000000000000000000000000b2
 MANIFEST=$(jq -nc --arg vault "$VAULT" '{deployment_status: "deployed", deployment_id: "t", chain_id: 11155111,
   contract_address: $vault, deploy_block: 7, request_charge_cap: 6, native_price_feed_address: $vault,
   native_price_feed_decimals: 8, native_price_max_age_seconds: 3600,
@@ -122,7 +124,7 @@ run() { # run CONFIG COMMAND...: a service command, its output in $T/out
   env PATH="$T/bin:$PATH" LUNAR_CONFIG_DIR="$T/$config" LUNAR_DATA_DIR="$T/data" ZKAPI_PROOF_SETUP_DIR=/setup \
     LEASE_TTL=300 SETTLEMENT_GRACE=5 SETTLEMENT_DEADLINE=14400 ZKAPI_RPC_URL=https://rpc.example/key \
     ZKAPI_STATE_SEED=5eed ZKAPI_CLEAR_SEED=5eed ZKAPI_OPENROUTER_MANAGEMENT_KEY=key \
-    ZKAPI_CHALLENGE_SENDER=0x1 ZKAPI_CHALLENGE_MAX_FEE_PER_GAS_WEI=3 \
+    ZKAPI_CHALLENGE_SENDER="$SENDER_A" ZKAPI_CHALLENGE_MAX_FEE_PER_GAS_WEI=3 \
     ZKAPI_CHALLENGE_MAX_PRIORITY_FEE_PER_GAS_WEI=2 ZKAPI_CHALLENGE_PRIORITY_FEE_PER_GAS_WEI=1 \
     "$@" > "$T/out" 2>&1
 }
@@ -172,6 +174,91 @@ for bad in '' https:// http://h.example 'https://h";} location /x { #' 'https://
 done
 ok "rpc checks PUBLIC_RPC_URL"
 
+# A change of the signer account.
+checkpoint() { # checkpoint SENDER [VAULT] [FROM_BLOCK]: as zkapi-challenged writes it
+  jq -n --arg sender "$1" --arg vault "${2:-0xaa}" --argjson block "${3:-7}" '{sender: $sender, chain_id: 11155111,
+    contract_address: $vault, from_block: $block, next_block: 9, last_block_hash: null, pending: {},
+    detached_nonces: {"3": {"sender": "0x00"}}}'
+}
+challenger_as() {
+  run good env ZKAPI_CHALLENGE_SENDER="$1" "${SH[@]}" "$ROOT/deploy/docker/zkapi-run.sh" challenger \
+    || { cat "$T/out" >&2; die "challenger as $1"; }
+}
+cp_file=$T/data/challenges.json
+checkpoint "$SENDER_A" > "$T/a.json"
+cp "$T/a.json" "$cp_file"
+challenger_as "${SENDER_A/a1/A1}"
+cmp -s "$T/a.json" "$cp_file" || die "the checkpoint of the same account moved"
+challenger_as "$SENDER_B"
+[ ! -e "$cp_file" ] || die "the challenger would get another account's checkpoint"
+cmp -s "$T/a.json" "$cp_file.$SENDER_A" || die "the old account's checkpoint is lost"
+grep -qx "arg $SENDER_B" "$T/out" || die "the challenger did not start as the new account"
+checkpoint "$SENDER_B" > "$cp_file"
+challenger_as "$SENDER_A"
+cmp -s "$T/a.json" "$cp_file" || die "the old account came back without its reserved nonces"
+[ -f "$cp_file.$SENDER_B" ] || die "the second account's checkpoint is lost"
+rm -f "$cp_file"*
+for other in "0xbb 7" "0xaa 8"; do
+  read -r -a fields <<<"$other"
+  checkpoint "$SENDER_A" "${fields[@]}" > "$cp_file"
+  challenger_as "$SENDER_B"
+  [ -f "$cp_file" ] || die "the checkpoint of another deployment moved: $other"
+done
+echo '{"sender":' > "$cp_file"
+challenger_as "$SENDER_B"
+[ -f "$cp_file" ] || die "an unreadable checkpoint moved"
+for bad in 0x1 "$SENDER_B${nl}$SENDER_B" "../$SENDER_B"; do
+  if run good env ZKAPI_CHALLENGE_SENDER="$bad" "${SH[@]}" "$ROOT/deploy/docker/zkapi-run.sh" challenger; then
+    die "challenger accepts the sender '$bad'"
+  fi
+done
+rm -f "$cp_file"*
+ok "challenger keeps one checkpoint per signer account"
+
+# verify-images.sh, on a repository and a gh of the test.
+git init -q "$T/repo"
+git -C "$T/repo" -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false \
+  commit -q --allow-empty -m release
+git -C "$T/repo" -c tag.gpgsign=false tag v1.2.3
+commit=$(git -C "$T/repo" rev-parse HEAD)
+mkdir -p "$T/repo/deploy/phala" "$T/gh"
+cp "$ROOT/deploy/phala/verify-images.sh" "$T/repo/deploy/phala/"
+cat > "$T/gh/gh" <<'STUB'
+#!/bin/sh
+printf '%s\n' "$*" >> "$GH_LOG"
+case "$3" in *"${GH_REFUSES:-none}"*) exit 1 ;; esac
+image=${3#oci://}
+echo "${GH_NAME:-${image%@*}}"
+STUB
+chmod +x "$T/gh/gh"
+for name in SIDECAR ZKAPI SIGNER KEYD ATTEST EDGE; do
+  echo "$name=sha256:$(printf '%s' "$name" | sha256sum | cut -d' ' -f1)"
+done > "$T/images.env"
+verify_images() { # verify_images TAG IMAGES_ENV [NAME=VALUE...]
+  local tag=$1 images=$2
+  shift 2
+  : > "$T/gh.log"
+  env PATH="$T/gh:$PATH" GH_LOG="$T/gh.log" "$@" \
+    bash "$T/repo/deploy/phala/verify-images.sh" "$tag" "$images" > "$T/out" 2>&1
+}
+verify_images v1.2.3 "$T/images.env" || { cat "$T/out" >&2; die "verify-images"; }
+[ "$(wc -l < "$T/gh.log")" = 6 ] || die "verify-images did not check six images"
+for part in "oci://ghcr.io/dmarzzz/lunar-keyd@$(sed -n 's/^KEYD=//p' "$T/images.env") " \
+  "--repo dmarzzz/LunarLLMGateway " "--source-ref refs/tags/v1.2.3 " "--source-digest $commit " \
+  "--signer-digest $commit " "--deny-self-hosted-runners " \
+  "--signer-workflow dmarzzz/LunarLLMGateway/.github/workflows/images.yml "; do
+  grep -qF -- "$part" "$T/gh.log" || die "verify-images does not pass $part"
+done
+if verify_images v1.2.3 "$T/images.env" GH_REFUSES=lunar-edge@; then die "verify-images accepts an image without an attestation"; fi
+if verify_images v1.2.3 "$T/images.env" GH_NAME=ghcr.io/dmarzzz/lunar-edge; then die "verify-images accepts an image under another name"; fi
+grep -v '^EDGE=' "$T/images.env" > "$T/five.env"
+if verify_images v1.2.3 "$T/five.env"; then die "verify-images accepts five images"; fi
+if verify_images v9.9.9 "$T/images.env"; then die "verify-images accepts an unknown tag"; fi
+git -C "$T/repo" -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false \
+  commit -q --allow-empty -m later
+if verify_images v1.2.3 "$T/images.env"; then die "verify-images accepts another checkout than the tag"; fi
+ok "verify-images checks every digest against repository, workflow, tag and commit"
+
 # db-init.
 db_init() { run good env "$@" "${SH[@]}" "$ROOT/deploy/docker/zkapi-run.sh" db-init; }
 db_init || die "db-init"
@@ -203,6 +290,43 @@ if [ -x "$ROOT/run/bin/zkapi" ] && [ -f "$ROOT/run/deploy/trusted.json" ] && com
   grep -q 'refusing to initialize' "$T/out" || { cat "$T/out" >&2; die "another vault: wrong reason"; }
   exec 9>&-
   ok "db-init with the real zkapi: bound, already bound, locked, another vault"
+
+  # The real challenger, on the database bound above. The stub's place is taken
+  # by a wrapper with a free status port, as a local stack may use 18725.
+  if [ -x "$ROOT/run/bin/zkapi-challenged" ]; then
+    cp "$ROOT/run/deploy/trusted.json" "$T/real/"
+    real_vault=$(jq -r .trusted_deployment.contract_address "$T/real/trusted.json" | tr 'A-F' 'a-f')
+    real_chain=$(jq -r .trusted_deployment.chain_id "$T/real/trusted.json")
+    sed -i -e "s/^VAULT=.*/VAULT=$real_vault/" -e "s/^CHAIN_ID=.*/CHAIN_ID=$real_chain/" "$T/real/stack.env"
+    cat > "$T/bin/zkapi-challenged" <<STUB
+#!/bin/sh
+for arg; do
+  shift
+  [ "\$arg" != 127.0.0.1:18725 ] || arg=127.0.0.1:0
+  set -- "\$@" "\$arg"
+done
+exec timeout 5 "$ROOT/run/bin/zkapi-challenged" "\$@"
+STUB
+    real_challenger() { # real_challenger SENDER: runs until it exits, 5 s at most
+      run real ZKAPI_PROOF_SETUP_DIR="$ROOT/third_party/zkapi/protocol/setup/v2-concession-dev" RUST_LOG=info \
+        ZKAPI_CHALLENGE_SENDER="$1" "${SH[@]}" "$ROOT/deploy/docker/zkapi-run.sh" challenger || true
+    }
+    checkpoint "$SENDER_A" "$real_vault" | jq --argjson chain "$real_chain" '.chain_id = $chain
+      | .detached_nonces = {} | .from_block = 8' > "$cp_file"
+    real_challenger "$SENDER_B"
+    grep -q 'checkpoint belongs to another deployment' "$T/out" \
+      || { cat "$T/out" >&2; die "the real challenger accepts another deploy block"; }
+    jq '.from_block = 7' "$cp_file" > "$T/real/cp" && mv "$T/real/cp" "$cp_file"
+    real_challenger "$SENDER_B"
+    grep -q 'challenge status listening' "$T/out" || { cat "$T/out" >&2; die "the real challenger does not start as a new account"; }
+    [ -f "$cp_file.$SENDER_A" ] || die "the real challenger's old checkpoint is lost"
+    real_challenger "$SENDER_A"
+    grep -q 'challenge status listening' "$T/out" || { cat "$T/out" >&2; die "the real challenger does not take the old account's checkpoint back"; }
+    [ -f "$cp_file" ] || die "the old account's checkpoint did not come back"
+    ok "the real challenger starts after a change of the signer account"
+  else
+    echo "skip the real challenger (needs run/bin/zkapi-challenged)"
+  fi
 else
   echo "skip db-init with the real zkapi (needs run/bin/zkapi, run/deploy/trusted.json and flock)"
 fi

@@ -18,6 +18,32 @@ need() {
   done
 }
 
+# One checkpoint per signer account. zkapi-challenged refuses the checkpoint of
+# another sender, so after a change of ZKAPI_CHALLENGE_SENDER the old one is
+# kept as challenges.json.<sender> and the challenger scans again from the
+# deploy block. It holds the nonces that the old account has reserved, so it
+# comes back with that account. A checkpoint that differs in anything else, or
+# cannot be read, stays where it is and the challenger refuses it.
+select_checkpoint() {
+  checkpoint=$DATA/challenges.json
+  sender=$(printf '%s' "$ZKAPI_CHALLENGE_SENDER" | tr 'A-F' 'a-f')
+  printf '%s' "$sender" | tr '\n' '?' | grep -Eqx '0x[0-9a-f]{40}' \
+    || die "ZKAPI_CHALLENGE_SENDER is not an address"
+  if [ -f "$checkpoint" ]; then
+    # Its first four fields: "SENDER CHAIN_ID VAULT FROM_BLOCK".
+    owner=$(tr -d ' \t\r\n' < "$checkpoint" | sed -n 's/^{"sender":"\(0x[0-9a-f]\{40\}\)","chain_id":\([0-9]*\),"contract_address":"0x0*\([0-9a-f]*\)","from_block":\([0-9]*\),.*/\1 \2 \3 \4/p')
+    vault=$(printf '%s\n' "$VAULT" | tr 'A-F' 'a-f' | sed 's/^0x0*//')
+    if [ "${owner#* }" = "$CHAIN_ID $vault $DEPLOY_BLOCK" ] && [ "${owner%% *}" != "$sender" ]; then
+      echo "zkapi-run: the signer account changed from ${owner%% *} to $sender"
+      mv "$checkpoint" "$checkpoint.${owner%% *}"
+    fi
+  fi
+  if [ ! -e "$checkpoint" ] && [ -f "$checkpoint.$sender" ]; then
+    echo "zkapi-run: using the earlier checkpoint of $sender"
+    mv "$checkpoint.$sender" "$checkpoint"
+  fi
+}
+
 [ -s "$CONFIG/stack.env" ] || die "missing $CONFIG/stack.env (did init succeed?)"
 # Parsed, never sourced: its values derive from unmeasured input, and this
 # container holds the seeds.
@@ -68,6 +94,7 @@ case "${1:-}" in
   challenger)
     need ZKAPI_CHALLENGE_SENDER ZKAPI_CHALLENGE_MAX_FEE_PER_GAS_WEI \
       ZKAPI_CHALLENGE_MAX_PRIORITY_FEE_PER_GAS_WEI ZKAPI_CHALLENGE_PRIORITY_FEE_PER_GAS_WEI
+    select_checkpoint
     exec zkapi-challenged --rpc-url http://signer:18724 \
       --indexer-url http://indexer:18721 --sender "$ZKAPI_CHALLENGE_SENDER" \
       --deployment "$CONFIG/trusted.json" \

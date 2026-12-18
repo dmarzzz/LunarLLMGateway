@@ -59,6 +59,15 @@ instead of working insecurely.
 - Intel TDX, NVIDIA confidential computing, and Phala's KMS, which holds the key
   of the CVM's disk.
 - The code in the release: the compose text and the image digests are measured.
+- **Who built the images. A VERIFIED result proves which image digests run, not
+  what is inside them.** An operator could push an edge that copies prompts and
+  publish its digest; every hash would match. Against that, the release workflow
+  has GitHub sign where each of our six images was built, and
+  [`verify-images.sh`](#check-the-images-operator-and-every-user) checks it. A
+  user who skips that step trusts the operator's word. A user who runs it still
+  trusts GitHub (its runners and its signing), the base images and third-party
+  images that our files pin by digest, and their own reading of the source at
+  the tag.
 - Not measured: the values of the encrypted env. The operator knows the seeds,
   the management key and the challenge key, and chooses the RPC. By design, none
   of them gives access to prompts.
@@ -100,6 +109,8 @@ helps today:
    offline. The owner can pause the vault.
 6. The repository at `github.com/dmarzzz/LunarLLMGateway`, and the commit of
    `third_party/zkapi` pushed to `dmarzzz/zkapi`. The image build checks out both.
+   **It must be public before the first tag:** GitHub signs image attestations for
+   a private repository only on Enterprise Cloud, and the release fails without.
 
 Log in once. The CLI stores the token in your home directory; in scripts set
 `PHALA_CLOUD_API_KEY` instead.
@@ -116,7 +127,17 @@ Run all commands from the repository root. `run/` is never committed, and
 ## 1. Release
 
 A tag starts `.github/workflows/images.yml`. It lints, builds six linux/amd64
-images, pushes them to GHCR, and collects their digests.
+images, pushes them to GHCR, has GitHub sign an attestation for each digest, and
+collects the digests.
+
+The lint job also sends 3000 streams through the edge, and builds nothing if one
+is cut short. On 2026-12-18 `cmd/edge` still had that fault, in about 1 of 200
+streamed replies to a POST. If `edge streams whole responses` fails, fix
+`cmd/edge`; do not skip the step. Run the same check before you tag:
+
+```sh
+scripts/ob "go test -count=3000 -failfast -run TestSSEFlush ./cmd/edge"
+```
 
 ```sh
 git tag v0.1.0
@@ -130,6 +151,13 @@ Then make the six `lunar-*` packages public (GitHub, Packages, Package settings)
 Users cannot audit images they cannot pull. While they are private, the three
 `DSTACK_DOCKER_*` lines of `deploy/phala/env.example` must be in the env file; a
 failed login stops the boot.
+
+Check the attestations as a user would, before you deploy:
+
+```sh
+git checkout v0.1.0
+deploy/phala/verify-images.sh v0.1.0 "$(find run/phala/release -name images.env)"
+```
 
 Write the compose files from the digests:
 
@@ -396,6 +424,28 @@ Open `https://trust.phala.com/app/<app-id>`. It checks the quote, the OS and the
 compose hash. It does not know our manifest or TLS key, which is why
 lunar-verify exists.
 
+### Check the images (operator and every user)
+
+lunar-verify compares digests. This step shows that the digests are our source.
+It needs `images.env` from the release, git, and the `gh` CLI, logged in to any
+GitHub account:
+
+```sh
+git clone https://github.com/dmarzzz/LunarLLMGateway && cd LunarLLMGateway
+git checkout v0.1.0
+mkdir -p run/phala          # put images.env and app-compose.json here
+deploy/phala/verify-images.sh v0.1.0 run/phala/images.env
+deploy/phala/render.sh run/phala/images.env
+jq -r .docker_compose_file run/phala/app-compose.json | diff - run/phala/compose.yml
+```
+
+`verify-images.sh` must end with `all 6 images were built from v0.1.0`. For each
+digest it checks that GitHub signed it for this repository, for `images.yml`, for
+the tag, and for the commit that you have checked out, on a runner of GitHub's.
+It exits with 1 at the first image that fails. The diff must be empty, apart from
+blank lines at the end: it ties these digests to the compose that lunar-verify
+pins. **Without both, the operator's word is all that says what the images do.**
+
 ### lunar-verify (operator and every user)
 
 A user needs this repository at the release tag, `app-compose.json` and the OS
@@ -424,8 +474,9 @@ go run ./cmd/lunar-verify --url "$(url 18714)" \
 | 3 | consistent but **not verified**: no verifier, or a hash was not pinned |
 
 If only the TCB status fails, read the advisories before you use
-`--allow-tcb-status`. To check that the pinned compose is our source, a user runs
-`render.sh` at the tag with the published `images.env` and repeats the diff above.
+`--allow-tcb-status`. Exit 0 says nothing about what is inside the images: that
+the pinned compose is our source is shown only by
+[Check the images](#check-the-images-operator-and-every-user).
 
 In onion mode the expected key is the onion address itself:
 
@@ -518,9 +569,26 @@ an upgrade.
 | value | can it change? |
 |---|---|
 | `ZKAPI_RPC_URL`, `PUBLIC_RPC_URL`, `KEYD_MANAGEMENT_KEY` | yes |
-| `ZKAPI_CHALLENGE_PRIVATE_KEY` and `_SENDER` | yes, together; fund the new account first, and not while a challenge is pending |
+| `ZKAPI_CHALLENGE_PRIVATE_KEY` and `_SENDER` | yes, together; see [below](#change-the-signer-account) |
 | `ZKAPI_STATE_SEED`, `ZKAPI_CLEAR_SEED` | never; the vault has their public keys |
 | `LUNAR_MANIFEST_B64`, `LUNAR_TRUSTED_B64` | never after the first deposit |
+
+### Change the signer account
+
+1. Make a new account (`cast wallet new`) and send it 0.6 Sepolia ETH.
+2. Put its key and address in `phala.env`, both, and run `phala envs update` as
+   above.
+3. Wait until `phala ps` shows `challenger` and `signer` as `(healthy)`.
+
+The challenger's checkpoint belongs to one account. `zkapi-run` sees the new
+`_SENDER`, keeps the old checkpoint on the disk as `challenges.json.<old address>`
+and starts a new one, which scans the vault from its deploy block. If you go back
+to the old account, its checkpoint comes back too, with the nonces it reserved.
+
+For a planned change, wait until no challenge is pending. After a leak, change the
+account at once: the new scan finds open escapes again. Then move the money out of
+the old account. A thief can spend its ETH, but the key gives no access to the
+vault or to prompts.
 
 ## 10. Teardown
 
@@ -623,6 +691,8 @@ URLs. For the text of a container's log, see
 | `indexer` stays unhealthy, `/health` gives 503 | the replay is still running, or the RPC provider does not serve `eth_call` at recent blocks or the log range. Try that provider in the rehearsal, where the log shows it |
 | `serverd` restarts | the lease values in the compose do not add up to the manifest's settlement window (14705) |
 | `signer` unhealthy | balance below 0.6 Sepolia ETH, base fee near the 50 gwei cap, or the RPC does not answer: check with the two `cast` commands in [Check](#6-check) |
+| `challenger` restarts right after an env change | `_SENDER` is not an address, or the manifest values now name another deploy block; restore them. A new signer account alone is no cause |
+| `verify-images.sh` fails | an image without our attestation: do not deploy it, do not use it. Or `gh` is not logged in, or the checkout is not at the tag |
 | `challenger` unhealthy, `signer` healthy | `indexer` is not healthy, the RPC is behind, or a challenge is due and blocked. Look at the signer address in a block explorer, and treat it as urgent when users have deposited |
 | chat fails, everything else works | `vllm` is still loading, or this is a CPU rehearsal |
 | lunar-verify fails on `compose-hash-pin` | the CVM runs another release than the one you pinned |
@@ -632,8 +702,10 @@ URLs. For the text of a container's log, see
 On 2026-12-18, without Phala and without Docker:
 
 - `deploy/docker/test.sh` passes on orbital-one, under dash and busybox. It covers
-  hostile env values, `db-init` with the real `zkapi` while its lock is held, and
-  the health checks of `challenger` and `signer` against fake replies.
+  hostile env values, `db-init` with the real `zkapi` while its lock is held, a
+  change of the signer account with the real `zkapi-challenged` up to its first
+  RPC call, `verify-images.sh` against a fake `gh`, and the health checks of
+  `challenger` and `signer` against fake replies.
 - The service commands of the compose ran as sandboxed processes on orbital-one
   (aarch64), against anvil with Sepolia's chain id and a fake dstack socket, in
   both endpoint modes. All origins but the chain RPC answered over SNI
@@ -645,7 +717,8 @@ On 2026-12-18, without Phala and without Docker:
 - `vault.sh` ran against anvil, not against Sepolia.
 - hadolint, shellcheck, actionlint and `docker compose config` pass.
 
-Not tested: building or running the images, linux/amd64, the GitHub workflow,
+Not tested: building or running the images, linux/amd64, the GitHub workflow and
+its attestations, a change of the signer account with a challenge pending,
 any `phala` command that needs an account, a real quote, the GPU, vLLM, Tor
 publication from the CVM, and a paid chat through this compose. The rehearsal is
 the first real test of most of these.
