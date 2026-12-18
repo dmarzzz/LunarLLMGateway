@@ -17,9 +17,15 @@
 #   shim   serverd's CONNECT proxy to the edge (connect-shim.py)
 #
 # init reads DSTACK_APP_ID, DSTACK_GATEWAY_DOMAIN, LUNAR_ENDPOINTS (tls|onion),
-# LUNAR_MANIFEST_B64, LUNAR_TRUSTED_B64 and KEYD_CONFIG.
+# LUNAR_MANIFEST_B64, LUNAR_TRUSTED_B64 and KEYD_CONFIG. All but
+# LUNAR_ENDPOINTS and KEYD_CONFIG are unmeasured: whoever sets them must not be
+# able to run code here or in a reader of /config. So they are checked as whole
+# strings (grep would accept any matching line), and stack.env is data that its
+# readers parse and never source. test.sh covers both.
 set -eu
 umask 077
+# Character ranges in patterns mean ASCII.
+export LC_ALL=C
 
 CONFIG=${LUNAR_CONFIG_DIR:-/config}
 PKI=${LUNAR_PKI_DIR:-/pki}
@@ -42,6 +48,19 @@ put() {
     mv -f "$put_file.new" "$put_file"
     log "wrote $put_file"
   fi
+}
+
+# stack_env: install stdin as stack.env. Every line must be NAME=value with a
+# value that is inert in any shell; anything else stops init.
+stack_env() {
+  cat > "$TMP/stack.env"
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in *=*) ;; *) die "stack.env: not NAME=value" ;; esac
+    name=${line%%=*} value=${line#*=}
+    case "$name" in '' | *[!A-Z_]*) die "stack.env: bad name" ;; esac
+    case "$value" in '' | *[!A-Za-z0-9.:/-]*) die "stack.env: bad value for $name" ;; esac
+  done < "$TMP/stack.env"
+  put 644 "$CONFIG/stack.env" < "$TMP/stack.env"
 }
 
 onion_host() {
@@ -132,8 +151,9 @@ init() {
     eval "value=\${$v:-}"
     [ -n "$value" ] || die "missing environment variable $v"
   done
-  echo "$DSTACK_APP_ID" | grep -Eqx '[0-9a-f]{40}' || die "DSTACK_APP_ID is not 40 hex digits"
-  echo "$DSTACK_GATEWAY_DOMAIN" | grep -Eqx '[a-z0-9]([a-z0-9.-]*[a-z0-9])?' || die "bad DSTACK_GATEWAY_DOMAIN"
+  case "$DSTACK_APP_ID" in *[!0-9a-f]*) die "DSTACK_APP_ID is not 40 hex digits" ;; esac
+  [ "${#DSTACK_APP_ID}" -eq 40 ] || die "DSTACK_APP_ID is not 40 hex digits"
+  case "$DSTACK_GATEWAY_DOMAIN" in *[!a-z0-9.-]* | [.-]* | *[.-]) die "bad DSTACK_GATEWAY_DOMAIN" ;; esac
   # Non-root services read /config; its files are public.
   chmod 755 "$CONFIG"
 
@@ -176,7 +196,7 @@ init() {
       "PRICE_MAX_AGE=\(.native_price_max_age_seconds)", "REQUEST_CHARGE_CAP=\(.request_charge_cap)"' "$TMP/lunar.json"
     echo "KEYD_HOST=$keyd"
     echo "KEYD_BASE=https://$keyd"
-  } | put 644 "$CONFIG/stack.env"
+  } | stack_env
 
   printf '%s' "$KEYD_CONFIG" | jq . > "$TMP/keyd.json" || die "KEYD_CONFIG is not JSON"
   put 644 "$CONFIG/keyd.json" < "$TMP/keyd.json"
@@ -214,9 +234,9 @@ case "${1:-}" in
   init) init ;;
   onion) onion ;;
   shim)
-    # shellcheck source=/dev/null
-    . "$CONFIG/stack.env"
-    exec python3 /usr/local/lib/lunar/connect-shim.py "$KEYD_HOST" 18757 edge 18714
+    keyd=$(sed -n 's/^KEYD_HOST=//p' "$CONFIG/stack.env")
+    [ -n "$keyd" ] || die "no KEYD_HOST in $CONFIG/stack.env (did init succeed?)"
+    exec python3 /usr/local/lib/lunar/connect-shim.py "$keyd" 18757 edge 18714
     ;;
   *)
     echo "usage: sidecar init|onion|shim" >&2

@@ -62,9 +62,32 @@ instead of working insecurely.
 - Not measured: the values of the encrypted env. The operator knows the seeds,
   the management key and the challenge key, and chooses the RPC. By design, none
   of them gives access to prompts.
-- An upgrade keeps the app id, the disk and the TLS key. The operator can
-  therefore change the code behind the same URL. The compose hash changes when
-  that happens, so users should verify again and not only once.
+- **The operator's whole upgrade history for this app id, not only the release
+  that runs now.** The CA key, the TLS key and the onion keys are on the CVM's
+  disk and survive upgrades, and Phala's KMS derives the disk key from the app
+  id, not from the compose. An operator can deploy a compose that copies these
+  keys out and then deploy the published one again. Every hash matches again and
+  lunar-verify says VERIFIED, while the operator can pose as the endpoint and
+  read prompts. **A VERIFIED result does not exclude a key leak under an earlier
+  compose, and verifying often does not either.** It proves which code runs now
+  and which key that code uses, not that nobody else has the key.
+
+We cannot close that last gap inside the compose. New keys on every boot, kept
+only in memory, would not be enough: containers that an earlier compose left on
+the same disk start again at the next boot and could read them. They would also
+change the onion addresses, and with them the manifest that wallets pin. What
+helps today:
+
+- The operator publishes the `app-compose.json` of **every** deployment under the
+  app id, rehearsals and debugging included, and never reuses an app id that ran
+  anything else.
+- If such a compose did run, or a key may have leaked, only a new CVM gives new
+  keys. It has a new app id, so it needs a new manifest, and
+  [a new vault](#upgrade).
+- If the app uses Phala's onchain KMS, its `DstackApp` contract emits
+  `ComposeHashAdded` for each compose that was ever allowed to boot. A user can
+  compare these events with the published list. Without it, the list is the
+  operator's word.
 
 ## Prerequisites
 
@@ -196,17 +219,24 @@ phala instance-types cpu
 phala deploy -n lunar-rehearsal \
   -c run/phala/compose.cpu.yml -e run/phala/secrets/phala.env \
   -t tdx.medium --disk-size 40G --image IMAGE_NAME \
-  --no-public-logs --no-public-sysinfo --listed --wait
+  --public-logs --no-public-sysinfo --listed --wait
 ```
 
-- Logs are public by default, hence `--no-public-logs`. Leave the TCB info
-  public: users and the Trust Center need it.
+- **`--public-logs` is for the rehearsal only.** With it, `phala logs` can read
+  the containers, and so can anyone who knows the app id. Without it the CLI
+  refuses (`ERR-17-006`, "Container logs are disabled") and the guest agent does
+  not serve logs at all, to you either. Our services log no secrets on purpose,
+  but an RPC error can show the RPC URL: put a provider key in `phala.env` that
+  you can revoke, and revoke it after the rehearsal.
+- Leave the TCB info public: users and the Trust Center need it.
 - `--listed` puts the app on the Trust Center.
 - The CLI encrypts the env file on your machine for the CVM's key.
 - Keep Phala's default pre-launch script. It sets `DSTACK_APP_ID` and
   `DSTACK_GATEWAY_DOMAIN`, without which `init` refuses to start.
 
-Continue with [Check](#6-check) and [Verify](#7-verify), then
+Continue with [Check](#6-check), including its part on logs, and
+[Verify](#7-verify). Do not go on before every container is healthy or explained:
+in production you cannot read why one is not. Then
 [delete the CVM](#10-teardown). The production CVM has another app id, so the
 manifest and all URLs change. That is harmless while nobody has deposited.
 
@@ -236,6 +266,9 @@ phala deploy --cvm-id "$CVM" \
   --no-public-logs --no-public-sysinfo --listed --wait
 ```
 
+`--no-public-logs` must be there, since the CLI's default is public. The logs
+hold no prompts, but they show when requests come in, and on a public port.
+
 The first boot pulls the vLLM image and 15 GB of weights. Until that is done,
 everything but chat works.
 
@@ -246,26 +279,62 @@ export CVM=THE_UUID
 phala ps "$CVM"
 ```
 
-`init` and `db-init` must have exited with 0, and everything else must be
-healthy. The limits before a container counts as unhealthy are long: 15 minutes
-for `indexer`, 30 for `vllm`. Container names are `dstack-<service>-1`:
+This is the main check in production, where nobody can read container logs, so
+the health checks say what the logs would. Container names are
+`dstack-<service>-1`, and the STATUS column must show:
+
+| container | expected status | what it proves |
+|---|---|---|
+| `init`, `db-init` | `Exited (0)` | keys and config made; the database belongs to this vault |
+| `indexer` | `(healthy)`, up to 15 minutes | the replay from the deploy block matches the vault |
+| `signer` | `(healthy)` | it can sign: at least 0.6 ETH, and the base fee is below its cap |
+| `challenger` | `(healthy)`, up to 5 minutes | deployment verified, the vault's events scanned, no critical alarm |
+| `attest` | `(healthy)` | the guest agent gives a quote |
+| `vllm` | `(healthy)`, up to 30 minutes | the model is loaded |
+| `shim` | `Up` | it has no health check |
+| the rest | `(healthy)` | the service answers |
+
+**`challenger` and `signer` must both say `(healthy)`, not `(health: starting)`,
+before you publish the manifest or anyone deposits.** Without them, a user can
+exit with an old, higher balance. If `phala ps` does not list containers, the
+same table is on the guest agent's page, `https://<app-id>-8090.<gateway>/`.
+
+Check the signer's money on chain as well:
+
+```sh
+RPC=https://ethereum-sepolia-rpc.publicnode.com
+cast balance --ether SIGNER_ADDRESS --rpc-url "$RPC"     # at least 0.6
+cast base-fee --rpc-url "$RPC"                           # well below 50000000000
+```
+
+The serial console works in production too. It has the boot and the output of
+`docker compose up`, so it names the container that stopped a boot, for example
+`service "init" didn't complete successfully: exit 1`. It does **not** have what
+the container itself printed:
+
+```sh
+phala logs --serial --cvm-id "$CVM" -n 100
+```
+
+### Container logs (rehearsal only)
+
+With `--public-logs` you can also read the reasons:
 
 ```sh
 phala logs dstack-init-1 --cvm-id "$CVM" -n 50
-phala logs dstack-challenger-1 --cvm-id "$CVM" -n 50
-phala logs --serial --cvm-id "$CVM" -n 100      # when no container starts
+phala logs dstack-challenger-1 --cvm-id "$CVM" -n 50     # deployment verified
+phala logs dstack-signer-1 --cvm-id "$CVM" -n 50         # "warnings":[]
 ```
 
-| check | expected |
-|---|---|
-| `dstack-challenger-1` log | `deployment verified`, then no errors |
-| `dstack-signer-1` log | `"status":"listening"` and `"warnings":[]` |
-| `dstack-vllm-1` log | the model is loaded |
+If production fails in a way that the rehearsal did not show, deploy the same
+compose once more with `--public-logs`, read the logs, and deploy again with
+`--no-public-logs`. Both restart the stack. This changes the compose hash, so
+lunar-verify fails for users in between; publish that `app-compose.json` too. The
+logs of containers that were already there become public as well.
 
-**The challenger must be healthy before you publish the manifest or anyone
-deposits.** Without it, a user can exit with an old, higher balance.
+### From outside
 
-From outside, with the app id and gateway domain that `phala cvms get` shows:
+With the app id and gateway domain that `phala cvms get` shows:
 
 ```sh
 export APP=THE_APP_ID GW=THE_GATEWAY_DOMAIN     # e.g. dstack-pha-usc2.phala.network
@@ -283,14 +352,18 @@ curl -fsS --cacert run/phala/ca.crt "$(url 18713)/health" | jq .
 curl -fsS --cacert run/phala/ca.crt "$(url 18714)/v1/models" | jq .
 curl -fsS --cacert run/phala/ca.crt "$(url 18711)/" -H 'content-type: application/json' \
   -d '{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]}'   # 0xaa36a7
+
+# The onion addresses (rpc, server, keyd) are names in the TLS certificate:
+openssl s_client -connect "$H:443" -servername "$H" </dev/null 2>/dev/null \
+  | openssl x509 -noout -ext subjectAltName | tr ',' '\n' | grep onion
 ```
 
 Until [Verify](#7-verify) passes, this CA is only what the network gave you.
 
-On the GPU machine, also check that the GPU is in confidential mode. The `vllm`
-log shows the GPU; `nvidia-smi conf-compute -q` must report `CC State: ON`, but
-production images have no shell, so ask Phala for the NVIDIA attestation of the
-rental. lunar-verify covers the CPU side (TDX) only.
+On the GPU machine, also check that the GPU is in confidential mode.
+`nvidia-smi conf-compute -q` must report `CC State: ON`, but production images
+have no shell, so ask Phala for the NVIDIA attestation of the rental.
+lunar-verify covers the CPU side (TDX) only.
 
 ## 7. Verify
 
@@ -307,11 +380,15 @@ jq -r .docker_compose_file run/phala/app-compose.json | diff - run/phala/compose
 ```
 
 The diff must be empty, apart from blank lines at the end. For a rehearsal,
-compare with `compose.cpu.yml`. Read the other fields too, above all
-`pre_launch_script`: it runs inside the CVM and is measured like the compose.
+compare with `compose.cpu.yml`. Read the other fields too. `pre_launch_script`
+runs inside the CVM and is measured like the compose, `allowed_envs` must hold
+only names from `deploy/phala/env.example`, and `public_logs` must be `false` in
+production.
 
 Attach `app-compose.json`, `images.env` and the OS image hash to the GitHub
-release. Publish the hash from step 4, not one copied from the running CVM.
+release. Publish the hash from step 4, not one copied from the running CVM. Keep
+the files of all earlier deployments of this app id published: users have to
+trust [all of them](#what-a-user-has-to-trust).
 
 ### Trust Center
 
@@ -341,7 +418,7 @@ go run ./cmd/lunar-verify --url "$(url 18714)" \
 
 | exit | meaning |
 |---|---|
-| 0 | verified: the quote, the code, the OS, the manifest and the TLS key |
+| 0 | verified: the quote, the code that runs now, the OS, the manifest and the TLS key. It does not exclude that an earlier compose [leaked the key](#what-a-user-has-to-trust) |
 | 1 | a check failed. Do not send prompts |
 | 2 | wrong usage |
 | 3 | consistent but **not verified**: no verifier, or a hash was not pinned |
@@ -381,8 +458,24 @@ yourself before you give the manifest to anyone else.
 
 ### Watch
 
-Daily: `phala ps`, the challenger's log, the signer's balance (0.6 Sepolia ETH),
-the balance of the Phala account, and the disk:
+Daily: `phala ps`, with the table in [Check](#6-check). `challenger` is unhealthy
+on a critical alarm, such as a missed or urgent challenge, stale polls or no new
+block for 10 minutes. `signer` is unhealthy when its balance or fee cap would not
+cover a challenge. Container logs are off in production, so these two states are
+the alarm: put the command in a cron job. It prints every container that is
+neither healthy nor a finished one-shot, and nothing when all is well:
+
+```sh
+phala ps "$CVM" --json | jq -rn '[inputs.containers[]?]
+  | if length == 0 then "no containers listed: CVM down?" else .[]
+    | select(.status | test("\\(healthy\\)|^Exited \\(0\\)") | not)
+    | select((.names[0] | test("shim")) and (.status | startswith("Up")) | not)
+    | "\(.names[0]) \(.status)" end'
+```
+
+Also check the signer's balance (0.6 Sepolia ETH), the balance of the Phala
+account in the dashboard, and the disk, which `--no-public-sysinfo` hides from the
+guest agent's page:
 
 ```sh
 cast balance --ether SIGNER_ADDRESS --rpc-url https://ethereum-sepolia-rpc.publicnode.com
@@ -394,7 +487,8 @@ phala cvms get "$CVM"
 Tag, download and render as in [Release](#1-release), then:
 
 ```sh
-phala deploy --cvm-id "$CVM" -c run/phala/compose.yml -e run/phala/secrets/phala.env --prepare-only
+phala deploy --cvm-id "$CVM" -c run/phala/compose.yml -e run/phala/secrets/phala.env \
+  --no-public-logs --no-public-sysinfo --listed --prepare-only
 phala deploy --cvm-id "$CVM" -c run/phala/compose.yml -e run/phala/secrets/phala.env \
   --no-public-logs --no-public-sysinfo --listed --wait
 ```
@@ -402,8 +496,9 @@ phala deploy --cvm-id "$CVM" -c run/phala/compose.yml -e run/phala/secrets/phala
 `--prepare-only` changes nothing and prints the new compose hash. The update
 restarts the containers and ends requests in flight; chat is down until vLLM has
 loaded the model again. The app id, volumes, keys and manifest stay, so wallets
-go on working. Check the challenger first, then publish the new
-`app-compose.json`: until you do, lunar-verify fails for users, as it should.
+go on working. Wait until `phala ps` shows `challenger` and `signer` healthy, then
+publish the new `app-compose.json`: until you do, lunar-verify fails for users, as
+it should. Leave the old ones published.
 
 To roll back, deploy the previous release's compose in the same way. Never move
 to another vault in place: `db-init` refuses a database of another vault. A new
@@ -417,7 +512,8 @@ phala envs update "$CVM" -e run/phala/secrets/phala.env
 ```
 
 This replaces the whole set, so always pass the complete file. The compose hash
-does not change.
+does not change. Afterwards check `challenger` and `signer` in `phala ps` as after
+an upgrade.
 
 | value | can it change? |
 |---|---|
@@ -511,15 +607,23 @@ From reading the CLI and dstack:
 
 ## Troubleshooting
 
+In production you see the status in `phala ps`, the serial console and the public
+URLs. For the text of a container's log, see
+[Container logs](#container-logs-rehearsal-only).
+
 | symptom | cause |
 |---|---|
-| `init` exits: missing variable | no default pre-launch script, or an incomplete env file |
+| `phala logs dstack-...` fails with `ERR-17-006` | the CVM runs with `--no-public-logs`, as production should |
+| `init` did not exit with 0 | no default pre-launch script, an incomplete env file, or a value that is not what its name says; init refuses odd characters and second lines |
+| `db-init` did not exit with 0 | the disk has a database of another vault |
+| `rpc` restarts | `PUBLIC_RPC_URL` is not a plain https URL |
 | image pull fails | packages private and no `DSTACK_DOCKER_*` lines, or an image without linux/amd64 |
 | `attest` unhealthy, `/v1/Attest` gives 404 | dstack OS older than 0.6.0 |
 | the URL gives a TLS or 502 error | the `s` is missing after the port, or `edge` is not up yet |
-| `indexer` health stays at 503 | the replay is still running, or the RPC provider does not serve `eth_call` at recent blocks or the log range; see its log |
-| `serverd` refuses to start | the lease values in the compose do not add up to the manifest's settlement window (14705) |
-| signer log shows `balance_below_required` | send Sepolia ETH to the signer |
+| `indexer` stays unhealthy, `/health` gives 503 | the replay is still running, or the RPC provider does not serve `eth_call` at recent blocks or the log range. Try that provider in the rehearsal, where the log shows it |
+| `serverd` restarts | the lease values in the compose do not add up to the manifest's settlement window (14705) |
+| `signer` unhealthy | balance below 0.6 Sepolia ETH, base fee near the 50 gwei cap, or the RPC does not answer: check with the two `cast` commands in [Check](#6-check) |
+| `challenger` unhealthy, `signer` healthy | `indexer` is not healthy, the RPC is behind, or a challenge is due and blocked. Look at the signer address in a block explorer, and treat it as urgent when users have deposited |
 | chat fails, everything else works | `vllm` is still loading, or this is a CPU rehearsal |
 | lunar-verify fails on `compose-hash-pin` | the CVM runs another release than the one you pinned |
 
@@ -527,6 +631,9 @@ From reading the CLI and dstack:
 
 On 2026-12-18, without Phala and without Docker:
 
+- `deploy/docker/test.sh` passes on orbital-one, under dash and busybox. It covers
+  hostile env values, `db-init` with the real `zkapi` while its lock is held, and
+  the health checks of `challenger` and `signer` against fake replies.
 - The service commands of the compose ran as sandboxed processes on orbital-one
   (aarch64), against anvil with Sepolia's chain id and a fake dstack socket, in
   both endpoint modes. All origins but the chain RPC answered over SNI

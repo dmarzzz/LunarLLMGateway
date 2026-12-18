@@ -19,8 +19,20 @@ need() {
 }
 
 [ -s "$CONFIG/stack.env" ] || die "missing $CONFIG/stack.env (did init succeed?)"
-# shellcheck source=/dev/null
-. "$CONFIG/stack.env"
+# Parsed, never sourced: its values derive from unmeasured input, and this
+# container holds the seeds.
+while IFS='=' read -r name value; do
+  case "$name" in
+    CHAIN_ID) CHAIN_ID=$value ;;
+    VAULT) VAULT=$value ;;
+    DEPLOY_BLOCK) DEPLOY_BLOCK=$value ;;
+    PRICE_FEED) PRICE_FEED=$value ;;
+    PRICE_FEED_DECIMALS) PRICE_FEED_DECIMALS=$value ;;
+    PRICE_MAX_AGE) PRICE_MAX_AGE=$value ;;
+    REQUEST_CHARGE_CAP) REQUEST_CHARGE_CAP=$value ;;
+    KEYD_BASE) KEYD_BASE=$value ;;
+  esac
+done < "$CONFIG/stack.env"
 need CHAIN_ID VAULT DEPLOY_BLOCK PRICE_FEED REQUEST_CHARGE_CAP ZKAPI_PROOF_SETUP_DIR \
   LEASE_TTL SETTLEMENT_GRACE SETTLEMENT_DEADLINE
 
@@ -34,8 +46,24 @@ case "${1:-}" in
     ;;
   db-init)
     # Idempotent for the same deployment; refuses a database bound to another.
-    exec zkapi --proof-setup-dir "$ZKAPI_PROOF_SETUP_DIR" \
-      db init --deployment "$CONFIG/trusted.json" --db "$DATA/server.db"
+    # After a crash dockerd starts serverd before compose runs this again, and
+    # serverd holds the writer lock. init_database compares the recorded
+    # binding before it takes that lock, so a held lock means a database that
+    # is in use and not another deployment's: nothing to do. Failing here would
+    # keep the challenger down.
+    status=0
+    out=$(zkapi --proof-setup-dir "$ZKAPI_PROOF_SETUP_DIR" \
+      db init --deployment "$CONFIG/trusted.json" --db "$DATA/server.db" 2>&1) || status=$?
+    printf '%s\n' "$out"
+    if [ "$status" -ne 0 ]; then
+      case "$out" in
+        *"cannot acquire exclusive server database writer lock"*)
+          echo "zkapi-run: $DATA/server.db is in use by a running server; left as it is"
+          status=0
+          ;;
+      esac
+    fi
+    exit "$status"
     ;;
   challenger)
     need ZKAPI_CHALLENGE_SENDER ZKAPI_CHALLENGE_MAX_FEE_PER_GAS_WEI \

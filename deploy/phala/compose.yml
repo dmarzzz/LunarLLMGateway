@@ -14,9 +14,14 @@
 # docker compose, silently and usually with nothing.
 #
 # Start order: init -> indexer -> db-init -> signer -> challenger -> keyd ->
-# serverd -> attest -> edge -> onion. Only the one-shots block the boot;
-# everything else retries, so an RPC outage during a reboot cannot keep the
-# challenger down.
+# serverd -> attest -> edge -> onion. Only the one-shots block the boot, and
+# they need no network; everything else retries, so an RPC outage during a
+# reboot cannot keep the challenger down. Nor can a crash, after which dockerd
+# starts serverd before compose does: db-init accepts its lock.
+#
+# Production hides container logs, so a health check here also has to tell the
+# operator what a log would. An unhealthy container is only reported, never
+# restarted.
 
 x-service: &service
   restart: unless-stopped
@@ -92,6 +97,13 @@ services:
     entrypoint: ["/bin/sh", "-ec"]
     command:
       - |
+        # Unmeasured, and pasted into the configuration: no character that
+        # could end the quoted string or name an nginx variable.
+        case "$$PUBLIC_RPC_URL" in
+          *[!A-Za-z0-9.:/?=_~%@+,\&-]*) echo "bad PUBLIC_RPC_URL" >&2; exit 1 ;;
+          https://?*) ;;
+          *) echo "PUBLIC_RPC_URL is not https" >&2; exit 1 ;;
+        esac
         cat > /tmp/nginx.conf <<EOF
         pid /tmp/nginx.pid;
         error_log /dev/stderr crit;
@@ -157,7 +169,8 @@ services:
       start_period: 900s
 
   # One-shot: creates server.db bound to this deployment, or checks that the
-  # existing one is. It refuses a database of another vault; nothing is wiped.
+  # existing one is. It refuses a database of another vault; nothing is wiped,
+  # and one that serverd already has open is left as it is.
   db-init:
     <<: *service
     image: ghcr.io/dmarzzz/lunar-zkapi@sha256:__ZKAPI_DIGEST__
@@ -180,8 +193,10 @@ services:
     entrypoint: ["/bin/sh", "-ec"]
     command:
       - |
-        . /config/stack.env
-        export ZKAPI_CHALLENGE_CHAIN_ID="$$CHAIN_ID" ZKAPI_CHALLENGE_VAULT="$$VAULT"
+        # Read, never sourced: this container holds the challenge key.
+        ZKAPI_CHALLENGE_CHAIN_ID=$$(sed -n 's/^CHAIN_ID=//p' /config/stack.env)
+        ZKAPI_CHALLENGE_VAULT=$$(sed -n 's/^VAULT=//p' /config/stack.env)
+        export ZKAPI_CHALLENGE_CHAIN_ID ZKAPI_CHALLENGE_VAULT
         exec node server.mjs
     environment:
       <<: *fees
@@ -196,9 +211,21 @@ services:
       init:
         condition: service_completed_successfully
     healthcheck:
-      test: ["CMD", "node", "--input-type=module", "-e", "const r = await fetch('http://127.0.0.1:18724/health', {signal: AbortSignal.timeout(5000)}); if (!r.ok) process.exit(1);"]
-      interval: 30s
-      timeout: 6s
+      # Healthy means no warnings: funded, and the base fee is below the cap.
+      test:
+        - CMD
+        - node
+        - --input-type=module
+        - -e
+        - |
+          const r = await fetch('http://127.0.0.1:18724/', {
+            method: 'POST', signal: AbortSignal.timeout(8000),
+            body: JSON.stringify({jsonrpc: '2.0', id: 1, method: 'zkapi_signerStatus', params: []}),
+          });
+          const {result} = await r.json();
+          if (result?.warnings?.length !== 0) process.exit(1);
+      interval: 60s
+      timeout: 10s
       retries: 3
       start_period: 30s
 
@@ -225,11 +252,14 @@ services:
       signer:
         condition: service_started
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "-m", "5", "-o", "/dev/null", "http://127.0.0.1:18725/livez"]
+      # Healthy means the deployment is verified, the vault's events are scanned
+      # and no critical alarm stands. poll_age_seconds is null until the first
+      # scan, which follows the verification; /health is 503 on an alarm.
+      test: ["CMD-SHELL", "curl -fsS -m 5 http://127.0.0.1:18725/health | grep -Eq '\"poll_age_seconds\": *[0-9]'"]
       interval: 30s
       timeout: 6s
       retries: 3
-      start_period: 60s
+      start_period: 300s
 
   # >>> gpu (render.sh --cpu drops this block)
   # The model, in Ollama's place and under Ollama's name for it, so keyd's
@@ -370,8 +400,8 @@ services:
       retries: 3
       start_period: 30s
 
-  # TLS ends here, inside the CVM, with a key that never leaves it. The only
-  # published ports. Reached without the s suffix, Phala's gateway speaks plain
+  # TLS ends here, inside the CVM, with a key made there. The only published
+  # ports. Reached without the s suffix, Phala's gateway speaks plain
   # http to them and gets an error, so no request can skip the passthrough.
   edge:
     <<: *service
@@ -453,7 +483,9 @@ networks:
 
 # All on the CVM's disk, encrypted with a key from Phala's KMS. They survive a
 # stop, a reboot and an upgrade, and are gone when the CVM or the GPU rental is
-# deleted.
+# deleted. That key comes from the app id and not from the compose: any compose
+# the operator ever runs under this app id can read every volume, endpoint keys
+# included (docs/PHALA.md, "What a user has to trust").
 volumes:
   config:
   pki:

@@ -30,6 +30,8 @@ jobs:
           done
       - name: shellcheck
         run: shellcheck -x deploy/docker/*.sh deploy/phala/*.sh
+      - name: container scripts
+        run: deploy/docker/test.sh
       - name: compose
         run: |
           zeros=$(printf '0%.0s' $(seq 64))
