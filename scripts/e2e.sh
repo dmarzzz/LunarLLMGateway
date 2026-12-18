@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# e2e.sh: THE gate. From a fresh chain on orbital-one: chain-up --fresh,
-# stack-up, then a user side under run/e2e/: stock lunarproxy (upstream main,
+# e2e.sh: THE gate. From a fresh chain on orbital-one: build-zkapi.sh (warm:
+# run/bin always matches the synced fork), chain-up --fresh, stack-up, then a
+# user side under run/e2e/: stock lunarproxy (upstream main,
 # unmodified) with our zkapi-clientd build and ZKAPI_DEPLOYMENT_MANIFEST
 # (through lunarproxy --env-file), zkapi mode, transport direct. The user
 # funds and deposits from an anvil account, chats, streams, probes the lease
@@ -21,7 +22,7 @@ source "$ROOT/scripts/lib/e2e-common.sh"
 
 case "${1:-}" in
   '') ;;
-  -h|--help) sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+  -h|--help) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
   *) echo "usage: e2e.sh" >&2; exit 2 ;;
 esac
 if [ "$(uname -s)" != Linux ]; then
@@ -74,7 +75,15 @@ HOST_BEFORE=$(host_services)
 mkdir -p "$E2E"
 kill_own
 
-# (1) Operator side from scratch.
+# (1) Operator side from scratch, on binaries built from the synced fork (a
+# warm build takes seconds; stack-up itself only checks that they exist).
+e2e_log "build-zkapi (log: run/logs/e2e-build.log)"
+mkdir -p "$LOGS"
+if ! bash "$ROOT/scripts/build-zkapi.sh" > "$LOGS/e2e-build.log" 2>&1; then
+  tail -n 30 "$LOGS/e2e-build.log" >&2
+  stop binaries "build-zkapi.sh failed"
+fi
+pass binaries "run/bin built from the synced fork; clientd sha256 $(sha256sum "$RUN/bin/zkapi-clientd" | cut -c1-12), walletd $(sha256sum "$RUN/bin/zkapi-walletd" | cut -c1-12)"
 e2e_log "chain-up --fresh"
 bash "$ROOT/scripts/chain-up.sh" --fresh || stop stack "chain-up --fresh failed"
 e2e_log "stack-up"
@@ -210,8 +219,10 @@ if [ -n "$ready_eth" ]; then
 fi
 pass funding "1 ETH from anvil #1, deposited; B0 = $B0 gwei"
 
-# (4) Requests through lunarproxy, all inside one key-reuse window.
+# (4) Requests through lunarproxy, all inside one key-reuse window. Every
+# prompt (reply, stream, refused) carries the canary.
 CANARY="e2e-$(python3 -c 'import uuid; print(uuid.uuid4())')"
+export E2E_CANARY=$CANARY
 # check_client NAME JQ-DETAIL SUBCOMMAND ARGS...
 check_client() {
   local name=$1 detail=$2 out
@@ -230,7 +241,7 @@ URL=http://$LP_LISTEN
 python3 "$CLIENT" keyd-watch --keyd "http://127.0.0.1:$KEYD_PORT" --keyd-env "$RUN/secrets/keyd.env" \
   --server-db "$RUN/zkapi/server.db" --out "$RESULTS/keyd_watch.json" --stop-file "$RESULTS/keyd_watch.stop" &
 watch_pid=$!
-E2E_CANARY=$CANARY check_client reply '"HTTP \(.status), model \(.model), \(.content_chars) chars, \(.usage.total_tokens // "?") tokens"' chat --url "$URL" --model "$MODEL"
+check_client reply '"HTTP \(.status), model \(.model), \(.content_chars) chars, \(.usage.total_tokens // "?") tokens"' chat --url "$URL" --model "$MODEL"
 check_client stream '"HTTP \(.status), \(.chunks) chunks, \(.content_deltas) content deltas, [DONE]"' stream --url "$URL" --model "$MODEL"
 check_client cap-refusal '"HTTP \(.status) JSON error, no completion: \(.message)"' capprobe --url "$URL" --model "$MODEL"
 # Let the last request's usage reach keyd's poller, then stop it.
@@ -268,26 +279,27 @@ withdraw() {
   )
 }
 drill() {
-  local dest before after id b1 _
-  if ! "$RUN/bin/zkapi-clientd" withdraw --help 2>&1 | grep -q -- '-approve'; then
+  local help dest before after id b1 _
+  help=$("$RUN/bin/zkapi-clientd" withdraw --help 2>&1 || true)
+  if [[ "$help" != *-approve* ]]; then
     skip withdraw-drill "zkapi-clientd withdraw has no explicit --to/--approve path"
     return 0
   fi
+  # The CLI supports the drill: from here on any failure fails the gate.
   dest=$(cast wallet new --json | jq -r '.[0].address')
   before=$(cast balance --rpc-url "$RPC" "$dest")
   # Fees come from the local signing address (the funding address).
   cast send --rpc-url "$RPC" --mnemonic "$ANVIL_MNEMONIC" --mnemonic-index 1 "$FUND_ADDR" \
-    --value 0.05ether >> "$E2E/fund.log" 2>&1 || { skip withdraw-drill "could not fund the signing address"; return 0; }
+    --value 0.05ether >> "$E2E/fund.log" 2>&1 || { fail withdraw-drill "could not fund the signing address"; return 0; }
   if ! withdraw --to "$dest" --fees wallet > "$E2E/withdraw-quote.log" 2>&1; then
-    skip withdraw-drill "no quote: $(grep -v '^$' "$E2E/withdraw-quote.log" | tail -1)"
+    fail withdraw-drill "no quote: $(grep -v '^$' "$E2E/withdraw-quote.log" | tail -1)"
     return 0
   fi
   id=$(sed -n 's/.*--approve \([^ ]*\)$/\1/p' "$E2E/withdraw-quote.log" | tail -1)
   if [ -z "$id" ]; then
-    skip withdraw-drill "the quote offered no approval: $(grep -v '^$' "$E2E/withdraw-quote.log" | tail -1)"
+    fail withdraw-drill "the quote offered no approval: $(grep -v '^$' "$E2E/withdraw-quote.log" | tail -1)"
     return 0
   fi
-  # From here on the drill has started: any failure fails the gate.
   if ! withdraw --approve "$id" > "$E2E/withdraw.log" 2>&1; then
     fail withdraw-drill "approve failed: $(grep -v '^$' "$E2E/withdraw.log" | tail -1)"
     return 0
@@ -335,5 +347,5 @@ if [ "${#CANARY}" -lt 40 ] || [ "$control" != "$E2E/canary-control" ]; then
 elif [ -n "$hits" ]; then
   fail no-prompt-logging "canary found in: $(tr '\n' ' ' <<<"$hits")"
 else
-  pass no-prompt-logging "canary ${CANARY:0:12}… in no file under run/ (transcript excluded; $(grep -c -F -e "$CANARY" "$TRANSCRIPT" || true) transcript hits)"
+  pass no-prompt-logging "canary ${CANARY:0:12}… (in the reply, stream and refused prompts) in no file under run/ (transcript excluded; $(grep -c -F -e "$CANARY" "$TRANSCRIPT" || true) transcript hits)"
 fi

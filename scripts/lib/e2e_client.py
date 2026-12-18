@@ -4,13 +4,12 @@
 Subcommands (each prints one JSON result line on stdout and exits 1 when its
 assertion fails, with the reason on stderr):
 
-  chat        a non-streamed chat through lunarproxy whose prompt carries the
-              canary ($E2E_CANARY); asserts HTTP 200, non-empty content and
-              the model.
+  chat        a non-streamed chat through lunarproxy; asserts HTTP 200,
+              non-empty content and the model.
   stream      a streamed chat; asserts >= 2 SSE data chunks, a content delta
               and a final [DONE].
   capprobe    a request whose worst case (max_tokens 1e8) exceeds every lease
-              cap; asserts a clean 4xx JSON error and no completion.
+              cap; asserts a clean 402 JSON error and no completion.
   keyd-watch  runs in the background while the requests run: polls keyd
               (GET /v1/keys and /v1/keys/{hash}, management key) every 0.2 s
               for every lease in serverd's database and keeps each key's
@@ -19,6 +18,8 @@ assertion fails, with the reason on stderr):
               GET /v1/keys/{hash} and that their usage sums to > 0; writes
               {hash: usage} to --out.
 
+The prompts of chat, stream and capprobe all carry the canary ($E2E_CANARY), so
+the scan for prompt logging covers the success, streaming and refusal paths.
 Request and response bodies are never written to disk; results carry only
 status codes, counts, lengths and the model name.
 """
@@ -67,14 +68,14 @@ def canary():
 
 
 def messages(text):
-    return [{"role": "user", "content": text}]
+    """A one-message conversation; every prompt carries the canary."""
+    return [{"role": "user", "content": f"{text} Reference: CANARY={canary()}"}]
 
 
 def cmd_chat(args):
-    prompt = f"Reply with the single word OK. Reference: CANARY={canary()}"
     status, _, resp = post(
         args.url + "/v1/chat/completions",
-        {"model": args.model, "messages": messages(prompt), "max_tokens": 32},
+        {"model": args.model, "messages": messages("Reply with the single word OK."), "max_tokens": 32},
     )
     result = {"check": "chat", "status": status}
     if status != 200:
@@ -146,8 +147,9 @@ def cmd_capprobe(args):
         message = (err.get("message", "") if isinstance(err, dict) else str(err or ""))
     result.update(json=isinstance(body, dict), message=message[:160],
                   content_type=(headers.get("Content-Type", "") if headers else ""))
-    if not 400 <= status < 500:
-        done(result, False, f"cap probe status {status}, want 4xx")
+    # 402 exactly: another 4xx (bad request, auth, rate limit) is no cap refusal.
+    if status != 402:
+        done(result, False, f"cap probe status {status}, want 402")
     if not isinstance(body, dict) or "error" not in body:
         done(result, False, "cap probe answer is not a JSON error")
     if body.get("choices"):

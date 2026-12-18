@@ -4,8 +4,9 @@
 
     scripts/ob 'bash scripts/e2e.sh'
 
-It starts from scratch every time (`chain-up --fresh`, `stack-up`), takes
-about 5 minutes (the deposit and the settlement wait dominate),
+It starts from scratch every time (`build-zkapi.sh`, `chain-up --fresh`,
+`stack-up`), takes about 5 minutes (the deposit and the settlement wait
+dominate; a cold first build of the fork adds its own time),
 prints a `check | result | detail` table and exits non-zero if any check
 FAILs. The operator stack stays up afterwards; the e2e processes are stopped.
 A second run (`OB_NOSYNC=1 scripts/ob 'bash scripts/e2e.sh'`) repeats it.
@@ -14,19 +15,20 @@ A second run (`OB_NOSYNC=1 scripts/ob 'bash scripts/e2e.sh'`) repeats it.
 
 | check | how |
 |---|---|
+| `binaries` | `scripts/build-zkapi.sh` rebuilds `run/bin` from the synced fork (seconds when nothing changed), so the gate never passes on stale binaries. The commit in `run/bin/VERSIONS.txt` is the box-only git base, not the synced `lunar` commit; the sha256 sums identify the binaries. |
 | `stack` | `scripts/chain-up.sh --fresh` and `scripts/stack-up.sh` succeed. |
 | `lunarproxy-upstream` | `run/e2e/lunarproxy` is a clone of github.com/vbuterin/lunarproxy whose HEAD equals `git ls-remote ... refs/heads/main` and whose `git status --porcelain` is empty, before and after `go build`. It is never modified. |
 | `profile` | our `zkapi-clientd` (`run/bin`) makes the zkapi profile `run/e2e/zkapi` with `config --setup --network mainnet`, reading `ZKAPI_DEPLOYMENT_MANIFEST=run/deploy/lunar.json`. |
 | `funding` | as a user does it: `lunarproxy config --transport direct --zkapi-mode mainnet --env-file run/e2e/client.env`, then `lunarproxy deposit zkapi` prints the deposit banner; 1 ETH from anvil account 1 is sent there; the deposit completes; `lunarproxy start` (no `--verbose`) reports `zkapi: daemon ready` and serves. `B0` is the wallet's private balance in gwei. |
-| `reply` | a chat through lunarproxy (`127.0.0.1:18730/v1/chat/completions`, prompt carrying a unique canary) returns HTTP 200, non-empty content, model `qwen2.5:7b`. |
+| `reply` | a chat through lunarproxy (`127.0.0.1:18730/v1/chat/completions`, like every prompt here it carries a unique canary) returns HTTP 200, non-empty content, model `qwen2.5:7b`. |
 | `stream` | a `stream: true` chat returns >= 2 SSE `data:` chunks, a content delta and `[DONE]`. |
-| `cap-refusal` | a request with `max_tokens` 1e8 (worst case far above the lease cap) gets a clean 4xx JSON error and no completion. |
+| `cap-refusal` | a request with `max_tokens` 1e8 (worst case far above the lease cap) gets a 402 JSON error and no completion; any other status fails. |
 | `keyd-usage` | for every lease in serverd's `run/zkapi/server.db`, keyd's `GET /v1/keys/{hash}` (management key from `run/secrets/keyd.env`) shows the key, with usage > 0 in total. Snapshot kept in `run/e2e/results/keyd_usage.json`. |
 | `settlement` | `tests/e2e/assert_settlement.py`: every lease is `finalized` with `charge_applied`; `usage_usd` equals keyd's usage; `charge_applied` equals the rounded usage exactly; total > 0 and each charge <= `REQUEST_CHARGE_CAP`. |
 | `balance-delta` | the wallet's settled session events sum to the same charge, and `B0 - B1` (wallet balance before and after, gwei) equals it exactly. |
-| `withdraw-drill` | `zkapi-clientd withdraw --to <fresh address> --fees wallet`, then `--approve <quote>`: the fresh address receives exactly the private balance left after settlement (`B1` gwei). SKIP (not FAIL) when no quote is offered; FAIL once approved and broken. |
+| `withdraw-drill` | `zkapi-clientd withdraw --to <fresh address> --fees wallet`, then `--approve <quote>`: the fresh address receives exactly the private balance left after settlement (`B1` gwei). SKIP only when the CLI has no `--approve` option; any failure after that, the quote included, is a FAIL. |
 | `host-untouched` | the `lunarproxy-direct` and `lunarproxy-ollama` user services have the same main PIDs before and after. |
-| `no-prompt-logging` | after everything stopped, no file under `run/` (the lunarproxy clone excluded) holds the canary, except lunarproxy's own transcript `run/e2e/transcript.log`. A planted control file first proves the scan finds it. |
+| `no-prompt-logging` | after everything stopped, no file under `run/` (the lunarproxy clone excluded) holds the canary that the reply, stream and refused prompts carried, except lunarproxy's own transcript `run/e2e/transcript.log`. A planted control file first proves the scan finds it. |
 
 The request and response bodies are never written to disk by the e2e client
 (`scripts/lib/e2e_client.py`); results carry status codes, counts and the model.
