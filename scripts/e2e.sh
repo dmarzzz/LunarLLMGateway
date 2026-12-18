@@ -243,7 +243,10 @@ python3 "$CLIENT" keyd-watch --keyd "http://127.0.0.1:$KEYD_PORT" --keyd-env "$R
 watch_pid=$!
 check_client reply '"HTTP \(.status), model \(.model), \(.content_chars) chars, \(.usage.total_tokens // "?") tokens"' chat --url "$URL" --model "$MODEL"
 check_client stream '"HTTP \(.status), \(.chunks) chunks, \(.content_deltas) content deltas, [DONE]"' stream --url "$URL" --model "$MODEL"
-check_client cap-refusal '"HTTP \(.status) JSON error, no completion: \(.message)"' capprobe --url "$URL" --model "$MODEL"
+check_client cap-refusal '"HTTP \(.status) JSON error, no completion; keyd: spending limit on lease key \(.keyd_key)"' capprobe \
+  --url "$URL" --model "$MODEL" --keyd-log "$LOGS/keyd.log" --server-db "$RUN/zkapi/server.db"
+# A refusal must not wedge the wallet: the next chat is served and paid.
+check_client reply-after-refusal '"HTTP \(.status), model \(.model), \(.content_chars) chars"' chat --url "$URL" --model "$MODEL"
 # Let the last request's usage reach keyd's poller, then stop it.
 sleep 2
 touch "$RESULTS/keyd_watch.stop"

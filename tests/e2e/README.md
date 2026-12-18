@@ -22,7 +22,8 @@ A second run (`OB_NOSYNC=1 scripts/ob 'bash scripts/e2e.sh'`) repeats it.
 | `funding` | as a user does it: `lunarproxy config --transport direct --zkapi-mode mainnet --env-file run/e2e/client.env`, then `lunarproxy deposit zkapi` prints the deposit banner; 1 ETH from anvil account 1 is sent there; the deposit completes; `lunarproxy start` (no `--verbose`) reports `zkapi: daemon ready` and serves. `B0` is the wallet's private balance in gwei. |
 | `reply` | a chat through lunarproxy (`127.0.0.1:18730/v1/chat/completions`, like every prompt here it carries a unique canary) returns HTTP 200, non-empty content, model `qwen2.5:7b`. |
 | `stream` | a `stream: true` chat returns >= 2 SSE `data:` chunks, a content delta and `[DONE]`. |
-| `cap-refusal` | a request with `max_tokens` 1e8 (worst case far above the lease cap) gets a 402 JSON error and no completion; any other status fails. |
+| `cap-refusal` | a request with `max_tokens` 1e8 (worst case far above the lease cap) gets a 402 JSON error and no completion; any other status fails. `run/logs/keyd.log` must show keyd's own 402 with the spending-limit reason on a lease key, since the client only sees a generic message. |
+| `reply-after-refusal` | the next chat after the refusal is served again (as `reply`), normally on a new lease, so more than one nonzero lease is settled. |
 | `keyd-usage` | for every lease in serverd's `run/zkapi/server.db`, keyd's `GET /v1/keys/{hash}` (management key from `run/secrets/keyd.env`) shows the key, with usage > 0 in total. Snapshot kept in `run/e2e/results/keyd_usage.json`. |
 | `settlement` | `tests/e2e/assert_settlement.py`: every lease is `finalized` with `charge_applied`; `usage_usd` equals keyd's usage; `charge_applied` equals the rounded usage exactly; total > 0 and each charge <= `REQUEST_CHARGE_CAP`. |
 | `balance-delta` | the wallet's settled session events sum to the same charge, and `B0 - B1` (wallet balance before and after, gwei) equals it exactly. |
@@ -43,8 +44,9 @@ serverd charges a lease from the USD usage keyd reports (`pricing.rs`
 
 with the lease's own billing quote (`units_per_eth` 1e9, `decimals` 8, the mock
 feed's `answer` 3000e8): at $3000/ETH one micro-USD is 1/3 gwei, so the
-smallest nonzero charge is 1 gwei, and the gate's chat plus stream (about 13
-micro-USD on one lease) costs about 5 gwei. The check is exact, not
+smallest nonzero charge is 1 gwei, and the gate costs about 7 gwei: the chat plus
+stream (about 13 micro-USD on one lease) 5, the refused request 0, the chat after
+it (about 4 micro-USD on its own lease) 2. The check is exact, not
 approximate, and the wallet's balance must drop by exactly the sum of the
 charges.
 

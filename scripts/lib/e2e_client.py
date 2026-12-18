@@ -9,7 +9,8 @@ assertion fails, with the reason on stderr):
   stream      a streamed chat; asserts >= 2 SSE data chunks, a content delta
               and a final [DONE].
   capprobe    a request whose worst case (max_tokens 1e8) exceeds every lease
-              cap; asserts a clean 402 JSON error and no completion.
+              cap; asserts a clean 402 JSON error and no completion, and that
+              keyd logged the refusal (402, spending limit) on a lease key.
   keyd-watch  runs in the background while the requests run: polls keyd
               (GET /v1/keys and /v1/keys/{hash}, management key) every 0.2 s
               for every lease in serverd's database and keeps each key's
@@ -129,7 +130,31 @@ def cmd_stream(args):
     done(result, True)
 
 
+def keyd_refusal(log_path, offset, server_db):
+    """The lease key prefix of a spending-limit 402 that keyd logged after
+    offset, or "" when none shows up within 5 s."""
+    deadline = time.monotonic() + 5
+    while True:
+        with open(log_path, "rb") as log:
+            log.seek(offset)
+            lines = log.read().splitlines()
+        prefixes = {h[:8] for h in lease_hashes(server_db)}
+        for line in lines:
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(event, dict) and event.get("msg") == "rejected" and event.get("status") == 402 \
+                    and event.get("reason", "").startswith("key spending limit would be exceeded") \
+                    and event.get("key") in prefixes:
+                return event["key"]
+        if time.monotonic() >= deadline:
+            return ""
+        time.sleep(0.2)
+
+
 def cmd_capprobe(args):
+    log_offset = os.path.getsize(args.keyd_log)
     status, headers, resp = post(
         args.url + "/v1/chat/completions",
         {"model": args.model, "messages": messages("Write a very long story."),
@@ -154,6 +179,10 @@ def cmd_capprobe(args):
         done(result, False, "cap probe answer is not a JSON error")
     if body.get("choices"):
         done(result, False, "cap probe returned a completion")
+    # The client only sees a generic message; keyd's log names the reason.
+    result["keyd_key"] = keyd_refusal(args.keyd_log, log_offset, args.server_db)
+    if not result["keyd_key"]:
+        done(result, False, "keyd logged no spending-limit refusal on a lease key")
     done(result, True)
 
 
@@ -242,6 +271,9 @@ def main():
         p.add_argument("--url", required=True, help="lunarproxy base URL (no /v1)")
         p.add_argument("--model", required=True)
         p.add_argument("--model-prefix", default="qwen2.5")
+        if name == "capprobe":
+            p.add_argument("--keyd-log", required=True, help="run/logs/keyd.log")
+            p.add_argument("--server-db", required=True)
     p = sub.add_parser("keyd-watch")
     p.add_argument("--keyd", required=True, help="keyd base URL")
     p.add_argument("--keyd-env", required=True, help="run/secrets/keyd.env")
