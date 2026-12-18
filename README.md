@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/assets/banner.webp" width="100%" alt="lunar llm gateway, beside a total eclipse: the disc stays dark and light shows only at its edge">
+  <img src="docs/assets/banner.avif" width="100%" alt="lunar llm gateway, beside a total eclipse: the disc stays dark and light shows only at its edge">
 </p>
 
 <h3 align="center">Serve the model on your GPUs without asking who is using it.</h3>
