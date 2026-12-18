@@ -134,14 +134,19 @@ collects the digests.
 
 The lint job also sends 3000 streams through the edge, and builds nothing if one
 is cut short. `cmd/edge` once had that fault, in about 1 of 200 streamed replies
-to a POST. The fix of 2026-12-18 is the `EnableFullDuplex` call in
-`cmd/edge/main.go`, and with it all 3000 pass. If `edge streams whole responses`
-fails, the commit lacks the fix or the fault is back: repair `cmd/edge`, do not
-skip the step. Before you tag, both of these must succeed:
+to a POST. The fix is an `EnableFullDuplex` call in `cmd/edge/main.go`; with it
+all 3000 pass. If `edge streams whole responses` fails, the commit lacks the fix
+or the fault is back: repair `cmd/edge`, do not skip the step.
+
+A tag holds the commit, not the edits in your checkout, and `scripts/ob` tests the
+checkout. So the first line refuses any file that is not committed. Tag only if
+the block ends with `ready to tag`:
 
 ```sh
-grep -n EnableFullDuplex cmd/edge/main.go
-scripts/ob 'go vet ./... && go test -count=3000 -failfast -run "^TestSSEFlush$" ./cmd/edge'
+test -z "$(git status --porcelain)" &&
+  git grep -n EnableFullDuplex HEAD -- cmd/edge/main.go &&
+  scripts/ob 'go vet ./... && go test -count=3000 -failfast -run "^TestSSEFlush$" ./cmd/edge' &&
+  echo "ready to tag"
 ```
 
 ```sh
@@ -255,12 +260,13 @@ phala deploy -n lunar-rehearsal \
   --public-logs --no-public-sysinfo --listed --wait
 ```
 
-- **`--public-logs` is for the rehearsal only.** With it, `phala logs` can read
+- **`--public-logs` is for CVMs that never serve a user.** With it, `phala logs` can read
   the containers, and so can anyone who knows the app id. Without it the CLI
   refuses (`ERR-17-006`, "Container logs are disabled") and the guest agent does
   not serve logs at all, to you either. Our services log no secrets on purpose,
   but an RPC error can show the RPC URL: put a provider key in `phala.env` that
-  you can revoke, and revoke it after the rehearsal.
+  you can revoke. After the rehearsal revoke it, and put a new one in `phala.env`
+  before you go to production.
 - Leave the TCB info public: users and the Trust Center need it.
 - `--listed` puts the app on the Trust Center.
 - The CLI encrypts the env file on your machine for the CVM's key.
@@ -349,9 +355,10 @@ the container itself printed:
 phala logs --serial --cvm-id "$CVM" -n 100
 ```
 
-### Container logs (rehearsal only)
+### Container logs (never in production)
 
-With `--public-logs` you can also read the reasons:
+On a rehearsal or debugging CVM, with `--public-logs`, you can also read the
+reasons:
 
 ```sh
 phala logs dstack-init-1 --cvm-id "$CVM" -n 50
@@ -359,11 +366,73 @@ phala logs dstack-challenger-1 --cvm-id "$CVM" -n 50     # deployment verified
 phala logs dstack-signer-1 --cvm-id "$CVM" -n 50         # "warnings":[]
 ```
 
-If production fails in a way that the rehearsal did not show, deploy the same
-compose once more with `--public-logs`, read the logs, and deploy again with
-`--no-public-logs`. Both restart the stack. This changes the compose hash, so
-lunar-verify fails for users in between; publish that `app-compose.json` too. The
-logs of containers that were already there become public as well.
+**Never use `--public-logs` on a CVM that has served a user or whose manifest is
+published**, not even for a minute. The logs of containers that were already there
+become public too, up to 30 MB for each. keyd writes a line for every chat: time,
+key-hash prefix, model, exact request and response sizes, and cost. Someone who
+also sees a client's network traffic can match times and sizes to a person, which
+undoes the privacy that users came for. Switching back to `--no-public-logs` does
+not recall what was copied.
+
+### Debug a production failure
+
+Leave production as it is, with its logs off, and repeat the failure on a fresh
+CVM that no user knows:
+
+1. Make an RPC provider key for this run only.
+2. Put the production files aside, **on the Mac and on orbital-one**. Nothing below
+   may overwrite the seeds or the manifest:
+
+   ```sh
+   test ! -e run/phala.production && mv run/phala run/phala.production
+   OB_NOSYNC=1 scripts/ob 'test ! -e run/phala.production && mv run/phala run/phala.production'
+   ```
+
+3. Make a separate vault as in [Vault](#2-vault), with the throwaway key as
+   `ZKAPI_RPC_URL` in `deployer.env` and another `DEPLOYMENT_ID`. Never reuse
+   production's `phala.env`: two signers would fight over nonces, and two servers
+   would accept the same note. The new signer needs its 0.6 Sepolia ETH only if
+   the fault is in `signer` or `challenger`.
+
+   ```sh
+   scripts/ob 'DEPLOYMENT_ID=lunar-phala-debug nohup bash deploy/phala/vault.sh > run/phala-vault.log 2>&1 < /dev/null &'
+   ```
+
+4. Render the compose from the same tag and the same `images.env` as production,
+   with `--cpu` if the fault is not in `vllm`:
+
+   ```sh
+   deploy/phala/render.sh --cpu "$(find run/phala.production/release -name images.env)"
+   ```
+
+5. Deploy it as a new CVM and read its logs as above. Send only test prompts, and
+   give its URLs and its manifest to nobody:
+
+   ```sh
+   phala deploy -n lunar-debug \
+     -c run/phala/compose.cpu.yml -e run/phala/secrets/phala.env \
+     -t tdx.medium --disk-size 40G --image IMAGE_NAME \
+     --public-logs --no-public-sysinfo --no-listed --wait
+   ```
+
+6. [Delete that CVM](#10-teardown), **revoke the throwaway RPC key**, and put the
+   production files back:
+
+   ```sh
+   mv run/phala "run/phala.debug.$(date +%s)" && mv run/phala.production run/phala
+   OB_NOSYNC=1 scripts/ob 'mv run/phala "run/phala.debug.$(date +%s)" && mv run/phala.production run/phala'
+   ```
+
+Ship the repair to production as a normal [upgrade](#upgrade).
+
+A fault in `vllm` needs a GPU, so this means a second rental ($132). The one
+exception is a new rental whose manifest is not published and which has served
+nobody but you: deploy there with `--public-logs`, read, then deploy again with
+`--no-public-logs`. After that revoke the RPC key that was in `phala.env`,
+[set a new one](#change-the-encrypted-env), and publish both `app-compose.json`
+files. Once the manifest is out, the exception is over. If a fault shows only with
+production's own database, the states in `phala ps` and the serial console are all
+there is.
 
 ### From outside
 
@@ -765,11 +834,11 @@ From reading the CLI and dstack:
 
 In production you see the status in `phala ps`, the serial console and the public
 URLs. For the text of a container's log, see
-[Container logs](#container-logs-rehearsal-only).
+[Debug a production failure](#debug-a-production-failure).
 
 | symptom | cause |
 |---|---|
-| `phala logs dstack-...` fails with `ERR-17-006` | the CVM runs with `--no-public-logs`, as production should |
+| `phala logs dstack-...` fails with `ERR-17-006` | the CVM runs with `--no-public-logs`, as production must. Do not switch it on: [debug on a fresh CVM](#debug-a-production-failure) |
 | `init` did not exit with 0 | no default pre-launch script, an incomplete env file, or a value that is not what its name says; init refuses odd characters and second lines |
 | `db-init` did not exit with 0 | the disk has a database of another vault |
 | `rpc` restarts | `PUBLIC_RPC_URL` is not a plain https URL |

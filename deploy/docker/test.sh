@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # test.sh: tests of sidecar.sh, zkapi-run.sh, verify-images.sh, clientd.sh and
-# the inline commands and health checks of deploy/phala/compose.yml, without
-# Docker and without Tor. Each service program is a stub that prints its arguments; `zkapi
-# db init` and zkapi-challenged also run for real when run/bin has them.
+# the inline commands and health checks of deploy/phala/compose.yml, and of the
+# log settings in docs/PHALA.md's commands, without Docker and without Tor. Each
+# service program is a stub that prints its arguments; `zkapi db init` and
+# zkapi-challenged also run for real when run/bin has them.
 #   scripts/ob 'bash deploy/docker/test.sh'
 # TEST_SH="busybox sh" runs the scripts in another shell than sh.
 set -euo pipefail
@@ -412,6 +413,30 @@ STUB
 else
   echo "skip db-init with the real zkapi (needs run/bin/zkapi, run/deploy/trusted.json and flock)"
 fi
+
+# Public logs show the time and size of every chat. In the runbook, a command may
+# turn them on only for a new CPU CVM, and must not leave the CLI's default (on).
+check_logs() { # check_logs RUNBOOK
+  awk '
+    /^ *```/ { code = !code; next }
+    !code { next }
+    { line = line $0; if (sub(/\\$/, " ", line)) next }
+    line ~ /^ *phala (deploy|cvms create) / {
+      n++
+      off = line ~ / --no-public-logs( |$)/; on = line ~ / --public-logs( |$)/
+      new_cpu = line ~ /compose\.cpu\.yml/ && line !~ / --cvm-id/
+      if (on == off || (on && !new_cpu)) { print "public logs: " line; bad = 1 }
+    }
+    { line = "" }
+    END { if (n < 4) { print "only " n + 0 " deploy commands found"; bad = 1 } exit bad }
+  ' "$1"
+}
+check_logs "$ROOT/docs/PHALA.md" >&2 || die "docs/PHALA.md would publish the logs of a production CVM"
+for change in 's/ --no-public-logs / --public-logs /' 's/ --no-public-logs / /'; do
+  sed "$change" "$ROOT/docs/PHALA.md" > "$T/runbook.md"
+  ! check_logs "$T/runbook.md" >/dev/null || die "the runbook check misses: $change"
+done
+ok "the runbook keeps production logs off"
 
 # The health checks that stand in for logs, against fake status servers.
 NODE=$(command -v node || true)
