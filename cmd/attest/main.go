@@ -63,7 +63,7 @@ func setup(args []string, stdout io.Writer) (*config, error) {
 	onion := fs.String("onion-pubkey", "", "onion service public key (32 raw bytes or Tor hs_ed25519_public_key); its sha256 is bound")
 	mockKey := fs.String("mock-key", defaultMockKey(), "mock backend: ed25519 seed file (created if missing)")
 	sock := fs.String("dstack-sock", attest.DefaultDstackSock, "dstack backend: guest agent unix socket")
-	appCompose := fs.String("app-compose", "", "dstack backend: read app_compose from this file instead of /v1/Info")
+	appCompose := fs.String("app-compose", "", "dstack backend: read app_compose from this file instead of the guest agent's Info")
 	if err := fs.Parse(args); err != nil {
 		return nil, err
 	}

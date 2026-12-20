@@ -39,8 +39,13 @@ type MockEvidence struct {
 }
 
 // DstackEvidence is what the dstack guest agent returned for this request.
+// Exactly one of Attestation and Quote is set: Attestation on dstack OS 0.6.0
+// or newer, Quote (with EventLog and VMConfig) on 0.5.x, whose guest agent has
+// no /v1 API.
 type DstackEvidence struct {
-	Attestation  string          `json:"attestation"` // hex, from POST /v1/Attest
+	Attestation  string          `json:"attestation,omitempty"` // hex, from POST /v1/Attest
+	Quote        string          `json:"quote,omitempty"`       // hex TDX quote, from POST /GetQuote
+	VMConfig     string          `json:"vm_config,omitempty"`   // from POST /GetQuote, as dstack-verifier wants it
 	ComposeHash  string          `json:"compose_hash,omitempty"`
 	AppCompose   string          `json:"app_compose,omitempty"`
 	AppID        string          `json:"app_id,omitempty"`

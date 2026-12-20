@@ -245,7 +245,11 @@ still renders to the deployed file.
 ## 4. Rehearsal on a CPU CVM ($)
 
 `attest` uses `/v1/Attest` and `/v1/Info` of the guest agent, which exist from
-**dstack OS 0.6.0**. Choose an image and keep its `os_image_hash`; users pin it.
+**dstack OS 0.6.0**. On 0.5.x it gets a 404 and falls back to `/GetQuote` and
+`/Info`; the evidence then holds a quote, its event log and the VM config, and
+lunar-verify sends dstack's verifier that form. The fallback is tested against
+fakes only, not on a 0.5.x machine. Choose an image and keep its
+`os_image_hash`; users pin it.
 
 ```sh
 phala os-images --prod
@@ -289,7 +293,8 @@ use the dashboard: cloud.phala.com, GPU TEE, Start Building, Custom Configuratio
 - 1x H200: 24 vCPU, 192 GB RAM, 141 GB VRAM, 1 TB disk.
 - On-demand is enough for a test. A commitment is paid upfront for the full term.
 - If the form offers an OS image, take 0.6.0 or newer. Our September rental ran
-  0.5.9, on which `attest` cannot work. Ask Phala before you pay.
+  0.5.9, and on 2026-12-20 the newest production GPU image in `phala os-images`
+  was `dstack-nvidia-0.5.15`. On 0.5.x `attest` uses its fallback.
 - Switch auto-renew off if you take a commitment.
 
 Plan a day for provisioning. We waited up to 31 hours.
@@ -843,7 +848,7 @@ URLs. For the text of a container's log, see
 | `db-init` did not exit with 0 | the disk has a database of another vault |
 | `rpc` restarts | `PUBLIC_RPC_URL` is not a plain https URL |
 | image pull fails | packages private and no `DSTACK_DOCKER_*` lines, or an image without linux/amd64 |
-| `attest` unhealthy, `/v1/Attest` gives 404 | dstack OS older than 0.6.0 |
+| `attest` unhealthy on dstack OS 0.5.x | the fallback to `/GetQuote` and `/Info` failed: read the error of `/attestation` on a CVM with public logs |
 | the URL gives a TLS or 502 error | the `s` is missing after the port, or `edge` is not up yet |
 | `indexer` stays unhealthy, `/health` gives 503 | the replay is still running, or the RPC provider does not serve `eth_call` at recent blocks or the log range. Try that provider in the rehearsal, where the log shows it |
 | `serverd` restarts | the lease values in the compose do not add up to the manifest's settlement window (14705) |
