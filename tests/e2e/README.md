@@ -1,14 +1,15 @@
 # End-to-end tests on the local Anvil chain
 
 Both tests use stock lunarproxy, our pinned zkAPI fork and Ollama with
-`qwen2.5:7b`. They send 1 test ETH from Anvil account 1 to a fresh wallet.
-Run only on an isolated box with no other payments. The tests count every
-lease created after the first database snapshot as their own.
+`qwen2.5:7b`. Anvil account 1 funds a fresh wallet with 1 test ETH,
+then sends 0.05 test ETH for withdrawal fees. Use an isolated box with no
+other payments. Each run replaces the previous test wallet on its route and
+counts every lease created after the first database snapshot as its own.
 
 | Command on the Linux box | What happens |
 |---|---|
 | `bash scripts/e2e.sh --fresh` | **Erases the chain and every balance.** Rebuilds the fork, deploys a fresh vault, starts the stack and tests direct chat, streaming, refusal, settlement and withdrawal. Stop the services and onion stack first. |
-| `bash scripts/e2e-tor.sh` | Uses the manual stack started by `scripts/onion-up.sh`. Tests the onion endpoints, attestation, chat, streaming and settlement. |
+| `bash scripts/e2e-tor.sh` | Uses the manual stack started by `scripts/onion-up.sh`. Tests the onion endpoints, attestation, chat, streaming, settlement and withdrawal. |
 | `bash scripts/e2e-tor.sh --against-running` | Uses the active systemd services. Leaves serverd running. |
 | `bash scripts/e2e-tor.sh --crash-test` | **Kills serverd** with a new lease open, restarts via `onion-up.sh`, then checks settlement. Manual stack only. Mutually exclusive with `--against-running`. |
 
@@ -33,6 +34,8 @@ stack running. A failed check makes the script exit nonzero.
   up first to whole microdollars, then to whole gwei, within that lease's
   bound. The total must be positive and match the settled wallet events
   and the wallet's balance decrease. See `results/settlement.json`.
+- Withdrawal must complete and pay the entire remaining private balance to
+  a fresh address. The local signing account pays gas separately.
 - A scan for the plaintext marker in every test prompt must find only a
   planted control file under `run/`. The lunarproxy source clone and current
   test transcript are excluded. Model server logs outside `run/` are outside
@@ -43,14 +46,13 @@ stack running. A failed check makes the script exit nonzero.
 Direct mode uses ports 18730–18732 and writes under `run/e2e/`. Asking for
 10.1 million output tokens ($1.01) must return HTTP 402 with a JSON error and
 a spending-limit refusal in keyd's log. The next request for 9.9 million
-($0.99) must work. Keyd forwards at most 1,024 tokens to the model. Withdrawal
-must transfer the full remaining balance to a fresh address when the client
-supports explicit approval.
+($0.99) must work. Keyd forwards at most 1,024 tokens to the model.
 
 Tor uses ports 18740–18742 and writes under `run/e2e-tor/`. It checks the
 mock attestation against the correct and an incorrect onion key, verifies the
-SOCKS settings and samples connections every 0.2 seconds. Short connections
-can escape sampling. `results/latency.json` records the first chat, two
+SOCKS settings and samples connections every 0.2 seconds, checking the
+withdrawal route separately. Sampling can miss short connections.
+`results/latency.json` records the first chat, two
 identical repeats and a separate stream in a new conversation. The stream
 reports time to first content and total elapsed time. Repeats can reuse a
 lease but do not establish reuse.

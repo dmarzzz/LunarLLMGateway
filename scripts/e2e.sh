@@ -204,62 +204,8 @@ stop_watcher
 # (5) Settlement and the exact balance delta.
 check_settlement
 
-# (6) Withdrawal drill: explicit-options private withdrawal of the whole
-# balance to a fresh address, the network fee paid by the local wallet.
-withdraw() {
-  (
-    set -a
-    # shellcheck source=/dev/null
-    . "$CLIENT_ENV"
-    set +a
-    env HOME="$LP_HOME" timeout 300 "$RUN/bin/zkapi-clientd" --config-dir "$ZK_PROFILE" withdraw "$@" < /dev/null
-  )
-}
-drill() {
-  local help dest before after id b1 _
-  help=$("$RUN/bin/zkapi-clientd" withdraw --help 2>&1 || true)
-  if [[ "$help" != *-approve* ]]; then
-    skip withdraw-drill "zkapi-clientd withdraw has no explicit --to/--approve path"
-    return 0
-  fi
-  # The CLI supports the drill: from here on any failure fails the gate.
-  dest=$(cast wallet new --json | jq -r '.[0].address')
-  before=$(cast balance --rpc-url "$RPC" "$dest")
-  # Fees come from the local signing address (the funding address).
-  cast send --rpc-url "$RPC" --mnemonic "$ANVIL_MNEMONIC" --mnemonic-index 1 "$FUND_ADDR" \
-    --value 0.05ether >> "$E2E/fund.log" 2>&1 || { fail withdraw-drill "could not fund the signing address"; return 0; }
-  if ! withdraw --to "$dest" --fees wallet > "$E2E/withdraw-quote.log" 2>&1; then
-    fail withdraw-drill "no quote: $(grep -v '^$' "$E2E/withdraw-quote.log" | tail -1)"
-    return 0
-  fi
-  id=$(sed -n 's/.*--approve \([^ ]*\)$/\1/p' "$E2E/withdraw-quote.log" | tail -1)
-  if [ -z "$id" ]; then
-    fail withdraw-drill "the quote offered no approval: $(grep -v '^$' "$E2E/withdraw-quote.log" | tail -1)"
-    return 0
-  fi
-  if ! withdraw --approve "$id" > "$E2E/withdraw.log" 2>&1; then
-    fail withdraw-drill "approve failed: $(grep -v '^$' "$E2E/withdraw.log" | tail -1)"
-    return 0
-  fi
-  for _ in $(seq 60); do
-    after=$(cast balance --rpc-url "$RPC" "$dest")
-    [ "$after" != "$before" ] && break
-    cast rpc --rpc-url "$RPC" anvil_mine 1 >/dev/null 2>&1 || true
-    withdraw --resume >> "$E2E/withdraw.log" 2>&1 || true
-    sleep 5
-  done
-  if [ "$after" = "$before" ]; then
-    fail withdraw-drill "approved, but $dest received nothing in 300s: $(grep -v '^$' "$E2E/withdraw.log" | tail -1)"
-    return 0
-  fi
-  b1=$(jq -r '.b1_gwei // empty' "$RESULTS/settlement.json" 2>/dev/null || true)
-  if [ -n "$b1" ] && [ "$after" != "${b1}000000000" ]; then
-    fail withdraw-drill "${dest:0:10}… received $after wei, not the private balance $b1 gwei"
-    return 0
-  fi
-  pass withdraw-drill "the whole private balance ($(cast from-wei "$after") ETH) reached fresh ${dest:0:10}…"
-}
-drill
+# (6) Withdraw to a fresh address, with the local signing account paying gas.
+check_withdrawal
 
 # (7) The host's lunarproxy services kept their processes.
 if [ "$(host_services)" = "$HOST_BEFORE" ]; then

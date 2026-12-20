@@ -147,7 +147,7 @@ counted in the test results.
 
 | Command | Effect |
 |---|---|
-| `bash scripts/e2e-tor.sh` | Tests deposit, chat and settlement on an existing manual onion stack |
+| `bash scripts/e2e-tor.sh` | Tests deposit, chat, settlement and withdrawal on a manual onion stack |
 | `bash scripts/e2e-tor.sh --against-running` | Tests the running systemd services |
 | `bash scripts/e2e-tor.sh --crash-test` | Deliberately kills serverd on an isolated manual stack to test recovery |
 | `bash scripts/e2e.sh --fresh` | **Erases the chain and every balance** for the [loopback suite](../tests/e2e/README.md). Run only on a disposable installation |

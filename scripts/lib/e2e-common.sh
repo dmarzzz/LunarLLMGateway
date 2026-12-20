@@ -55,7 +55,6 @@ record() {
   e2e_log "$2 $1: $3"
 }
 pass() { record "$1" PASS "$2"; }
-skip() { record "$1" SKIP "$2"; }
 fail() { record "$1" FAIL "$2"; }
 
 e2e_failed() {
@@ -229,6 +228,40 @@ check_settlement() {
     fail settlement "$(cat "$RESULTS/settlement.err")"
     fail balance-delta "not verified (settlement failed)"
   fi
+}
+
+withdraw() {
+  (
+    set -a
+    # shellcheck source=/dev/null
+    . "$CLIENT_ENV"
+    set +a
+    env HOME="$LP_HOME" timeout 900 "$RUN/bin/zkapi-clientd" --config-dir "$ZK_PROFILE" withdraw "$@" < /dev/null
+  )
+}
+
+# The pinned client waits for finality on approval. The fee top-up stays
+# outside the private balance, so the recipient must get the full remainder.
+check_withdrawal() {
+  local dest id remaining before received
+  e2e_failed && return 0
+  remaining=$(jq -er 'select(.ok) | .b1_gwei | select(. > 0)' "$RESULTS/settlement.json")
+  dest=$(cast wallet new --json | jq -er '.[0].address')
+  before=$(cast balance --rpc-url "$RPC" "$dest")
+  [ "$before" = 0 ] || { fail withdraw-drill "destination already funded"; return; }
+  cast send --rpc-url "$RPC" --mnemonic "$ANVIL_MNEMONIC" --mnemonic-index 1 "$FUND_ADDR" \
+    --value 0.05ether >> "$E2E/fund.log" 2>&1 || { fail withdraw-drill "could not fund the signing address"; return; }
+  withdraw --to "$dest" --fees wallet > "$E2E/withdraw-quote.log" 2>&1 \
+    || { fail withdraw-drill "quote failed (see $E2E/withdraw-quote.log)"; return; }
+  id=$(sed -n 's/.*--approve \([^ ]*\)$/\1/p' "$E2E/withdraw-quote.log" | tail -1)
+  [ -n "$id" ] || { fail withdraw-drill "the quote offered no approval"; return; }
+  withdraw --approve "$id" > "$E2E/withdraw.log" 2>&1 \
+    || { fail withdraw-drill "approval failed (see $E2E/withdraw.log)"; return; }
+  grep -q '^complete:' "$E2E/withdraw.log" || { fail withdraw-drill "client did not confirm completion"; return; }
+  received=$(cast balance --rpc-url "$RPC" "$dest")
+  [ "$received" = "${remaining}000000000" ] \
+    || { fail withdraw-drill "received $received wei, expected $remaining gwei"; return; }
+  pass withdraw-drill "full balance ($(cast from-wei "$received") ETH) reached fresh ${dest:0:10}…"
 }
 
 # A single scan must find the planted control and no other plaintext copy.

@@ -157,8 +157,9 @@ LUNARPROXY_CONFIG=~/lunar/proxy.json ~/lunar/bin/lunarproxy deposit zkapi
 
 Use the printed minimum and address. For Anvil, ask the
 [operator to fund it](OPERATING.md#fund-a-user). For Sepolia, send **Sepolia
-test ETH only**. Wait for `== zkAPI deposit complete`, then update your
-wallet backup. If interrupted, rerun the deposit command.
+test ETH only**. The Tor deposit took 16 minutes in our RC4 test. Wait for
+`== zkAPI deposit complete` and update your backup. If interrupted, rerun
+the deposit command with the same wallet.
 
 ```sh
 LUNARPROXY_CONFIG=~/lunar/proxy.json ~/lunar/bin/lunarproxy start
@@ -219,4 +220,4 @@ lunar_withdraw --approve QUOTE_ID
 ```
 
 Wait for `complete`. Use `lunar_withdraw --resume` after an interruption.
-The prototype withdrawal test ran locally. Withdrawal over Tor is unverified.
+RC4 completed full withdrawals on Anvil over both loopback and Tor.

@@ -4,7 +4,7 @@
 # against keyd's onion (and a negative control), stock lunarproxy with
 # --transport tor and our zkapi-clientd with relay tor:// and
 # run/deploy/lunar-onion.json. Deposit, time a chat, two exact repeats and
-# a separate streamed conversation. Verify token charges, lease settlement
+# a separate streamed conversation. Check charges, settlement, full withdrawal
 # and prompt logging. A sampler checks observed sockets against SOCKS and IPC.
 # Prints a check | result | detail table; exits non-zero on any FAIL.
 # Ports: 18740 (lunarproxy), 18741 (clientd), 18742 (walletd). SOCKS: the box's
@@ -163,7 +163,7 @@ fi
 (cd "$LP_SRC" && go build -o "$LP_BIN" .) || stop lunarproxy-upstream "go build failed"
 pass lunarproxy-upstream "$(git -C "$LP_SRC" remote get-url origin) @ $(git -C "$LP_SRC" rev-parse --short=12 HEAD), unmodified"
 
-# (5) From here to the last request, sample the sockets of the client
+# (5) For chat and withdrawal separately, sample the sockets of the client
 # processes (same rule as own_pids, in one process to keep up 5 Hz).
 cat > "$E2E/sampler.py" <<'PY'
 """sampler.py E2E_DIR OUT: every 0.2 s, record the distinct TCP and UDP
@@ -232,8 +232,11 @@ while running:
     time.sleep(max(0.0, 0.2 - (time.monotonic() - t)))
 save()
 PY
-python3 "$E2E/sampler.py" "$E2E" "$RESULTS/peers.txt" &
-sampler_pid=$!
+sample_peers() {
+  python3 "$E2E/sampler.py" "$E2E" "$RESULTS/$1.txt" &
+  sampler_pid=$!
+}
+sample_peers peers
 
 # (6) The zkapi profile: the onion manifest, relay tor:// from the start.
 # source: ZKAPI_PROOF_SETUP_DIR (not exported).
@@ -361,24 +364,28 @@ pass latency "$(jq -r '"first \(.first_request_ms) ms, repeats \(.repeated_reque
 # (10) Where the client processes connected. Allowed are SOCKS and each other.
 # Everything else fails: an operator port, the host's other services, a
 # non-loopback peer, DNS.
-samples=$(sed -n 's/^samples //p' "$RESULTS/peers.txt")
-to_socks=$(awk -v s="$SOCKS" '$3 == "outbound" && $4 == s {print $1}' "$RESULTS/peers.txt" | sort -u | tr '\n' ' ')
-bad=$(awk -v s="$SOCKS" '
-  $1 == "samples" { next }
-  $2 == "tcp" && $3 == "outbound" && $4 == s { next }
-  $2 == "tcp" && $3 != "outbound" && $4 ~ /^(127\.[0-9.]+|\[::1\]|\[::ffff:127\.[0-9.]+\]):/ { next }
-  { print }' "$RESULTS/peers.txt" | tr '\n' ';')
-if [ "${samples:-0}" -lt 50 ]; then
-  fail no-loopback "only ${samples:-0} samples of the client's sockets"
-elif [ -n "$bad" ]; then
-  fail no-loopback "client connections outside Tor: $bad"
-elif [ -z "$to_socks" ]; then
-  fail no-loopback "no client connection to $SOCKS was seen"
-else
-  pass no-loopback "$samples samples: ${to_socks% } -> $SOCKS; no other service or operator port, no non-loopback peer, no DNS"
-fi
-e2e_log "peers (run/e2e-tor/results/peers.txt):"
-sed 's/^/[e2e]   /' "$RESULTS/peers.txt"
+check_peers() {
+  local label=$1 file=$RESULTS/$2.txt samples to_socks bad
+  samples=$(sed -n 's/^samples //p' "$file")
+  to_socks=$(awk -v s="$SOCKS" '$3 == "outbound" && $4 == s {print $1}' "$file" | sort -u | tr '\n' ' ')
+  bad=$(awk -v s="$SOCKS" '
+    $1 == "samples" { next }
+    $2 == "tcp" && $3 == "outbound" && $4 == s { next }
+    $2 == "tcp" && $3 != "outbound" && $4 ~ /^(127\.[0-9.]+|\[::1\]|\[::ffff:127\.[0-9.]+\]):/ { next }
+    { print }' "$file" | tr '\n' ';')
+  if [ "${samples:-0}" -lt 50 ]; then
+    fail "$label" "only ${samples:-0} samples of the client's sockets"
+  elif [ -n "$bad" ]; then
+    fail "$label" "client connections outside Tor: $bad"
+  elif [ -z "$to_socks" ]; then
+    fail "$label" "no client connection to $SOCKS was seen"
+  else
+    pass "$label" "$samples samples: ${to_socks% } -> $SOCKS; no other service or operator port, no non-loopback peer, no DNS"
+  fi
+  e2e_log "peers ($file)"
+  sed 's/^/[e2e]   /' "$file"
+}
+check_peers no-loopback peers
 e2e_log "note: sampling supplements the configuration checks; a connection shorter than 0.2 s can be missed."
 e2e_log "note: client and host share this machine, so this shows neither anonymity nor network separation."
 
@@ -406,6 +413,12 @@ PY
   pass restart "restarted serverd with $open_leases active lease(s)"
 fi
 check_settlement
+if ! e2e_failed; then
+  sample_peers withdrawal
+  check_withdrawal
+  stop_sampler
+  check_peers withdrawal-route withdrawal
+fi
 
 # (12) The host's lunarproxy services kept their processes.
 kill_own
