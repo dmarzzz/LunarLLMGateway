@@ -35,13 +35,13 @@ type Key struct {
 	UsageNano    int64     `json:"usage_nano"`
 	ReservedNano int64     `json:"-"` // in-flight worst cases; never persisted
 	Disabled     bool      `json:"disabled"`
-	Deleted      bool      `json:"deleted"` // tombstone
+	Deleted      bool      `json:"deleted,omitempty"` // legacy tombstone, read only
 	CreatedAt    time.Time `json:"created_at"`
 }
 
 type stateFile struct {
-	Version int    `json:"version"`
-	Keys    []*Key `json:"keys"`
+	Version int   `json:"version"`
+	Keys    []Key `json:"keys"`
 }
 
 // Store holds all keys in memory behind one mutex and persists them
@@ -78,8 +78,11 @@ func OpenStore(dir string, logger *slog.Logger) (*Store, error) {
 		return nil, fmt.Errorf("store: decode %s: %w", stateFileName, err)
 	}
 	for _, k := range st.Keys {
-		if k == nil || !validHash(k.Hash) {
+		if !validHash(k.Hash) {
 			return nil, errors.New("store: state file holds an invalid key hash")
+		}
+		if k.Deleted {
+			continue
 		}
 		exp, err := parseExpiry(k.ExpiresAtRaw)
 		if err != nil {
@@ -87,12 +90,12 @@ func OpenStore(dir string, logger *slog.Logger) (*Store, error) {
 		}
 		k.ExpiresAt = exp
 		k.ReservedNano = 0
-		s.keys[k.Hash] = k
+		s.keys[k.Hash] = &k
 	}
 	return s, nil
 }
 
-// Len returns the number of stored keys, including tombstones.
+// Len includes disabled and expired keys awaiting settlement.
 func (s *Store) Len() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -103,15 +106,12 @@ func (s *Store) Len() int {
 func (s *Store) persist() error {
 	s.persistMu.Lock()
 	defer s.persistMu.Unlock()
-	s.mu.Lock()
-	st := stateFile{Version: 1, Keys: make([]*Key, 0, len(s.keys))}
-	for _, k := range s.keys {
-		c := *k
-		st.Keys = append(st.Keys, &c)
-	}
-	s.mu.Unlock()
-	sort.Slice(st.Keys, func(i, j int) bool { return keyLess(st.Keys[i], st.Keys[j]) })
-	data, err := json.MarshalIndent(st, "", " ")
+	return s.writeSnapshot()
+}
+
+// writeSnapshot requires persistMu.
+func (s *Store) writeSnapshot() error {
+	data, err := json.Marshal(stateFile{Version: 1, Keys: s.list()})
 	if err != nil {
 		return err
 	}
@@ -186,7 +186,7 @@ func (s *Store) get(hash string) (Key, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	k := s.keys[hash]
-	if k == nil || k.Deleted {
+	if k == nil {
 		return Key{}, errNotFound
 	}
 	return *k, nil
@@ -199,7 +199,7 @@ func (s *Store) get(hash string) (Key, error) {
 func (s *Store) setDisabled(hash string, disabled bool) (Key, error) {
 	s.mu.Lock()
 	k := s.keys[hash]
-	if k == nil || k.Deleted {
+	if k == nil {
 		s.mu.Unlock()
 		return Key{}, errNotFound
 	}
@@ -214,20 +214,29 @@ func (s *Store) setDisabled(hash string, disabled bool) (Key, error) {
 	return c, s.persist()
 }
 
-// remove tombstones a key, settles and stops its in-flight requests, and
-// persists.
+// Only DELETE discards usage. A retry must not see "not found" until the
+// deletion is durable, since serverd treats that as success.
 func (s *Store) remove(hash string) error {
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
 	s.mu.Lock()
 	k := s.keys[hash]
-	if k == nil || k.Deleted {
+	if k == nil {
 		s.mu.Unlock()
 		return errNotFound
 	}
-	k.Deleted = true
+	k.Disabled = true
 	stop := s.retireLocked(hash)
+	delete(s.keys, hash)
 	s.mu.Unlock()
 	stop()
-	return s.persist()
+	if err := s.writeSnapshot(); err != nil {
+		s.mu.Lock()
+		s.keys[hash] = k // keep final usage available, with spending stopped
+		s.mu.Unlock()
+		return err
+	}
+	return nil
 }
 
 // list returns copies of the live keys sorted by (created_at, hash).
@@ -235,9 +244,7 @@ func (s *Store) list() []Key {
 	s.mu.Lock()
 	out := make([]Key, 0, len(s.keys))
 	for _, k := range s.keys {
-		if !k.Deleted {
-			out = append(out, *k)
-		}
+		out = append(out, *k)
 	}
 	s.mu.Unlock()
 	sort.Slice(out, func(i, j int) bool { return keyLess(&out[i], &out[j]) })

@@ -293,6 +293,9 @@ func verify(ctx context.Context, stdout io.Writer, o opts) (int, error) {
 		fmt.Fprintln(stdout, "  The expected key's address is "+onionAddr)
 		code = exitManual
 	case res.Verified:
+		if !isMock {
+			fmt.Fprintln(stdout, "Checked the CPU quote, deployment pins and endpoint binding. GPU attestation and model weights are unchecked.")
+		}
 		fmt.Fprintln(stdout, "RESULT: "+res.Status)
 	default:
 		fmt.Fprintln(stdout, "RESULT: FAILED (not verified)")

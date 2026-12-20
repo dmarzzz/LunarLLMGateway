@@ -77,9 +77,19 @@ func TestStorePersistReload(t *testing.T) {
 		t.Fatalf("temp files left behind: %v", entries)
 	}
 
+	// Earlier versions kept deleted keys on disk. The next write drops them.
+	old, _ := newTestKey(t, 1)
+	old.Deleted = true
+	st.Keys = append(st.Keys, *old)
+	if err := os.WriteFile(filepath.Join(dir, stateFileName), mustJSON(t, st), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	s2, err := OpenStore(dir, logger)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if s2.Len() != 2 {
+		t.Fatal("legacy tombstone kept in memory")
 	}
 	usage, reserved, limit, ok := s2.accounting(k.Hash)
 	if !ok || usage != 700 || reserved != 0 || limit != limitNano(0.5) {
@@ -98,12 +108,50 @@ func TestStorePersistReload(t *testing.T) {
 	if err := s2.remove(k2.Hash); err != nil {
 		t.Fatal(err)
 	}
-	s3, _ := OpenStore(dir, logger)
-	if _, err := s3.get(k2.Hash); err != errNotFound {
-		t.Fatal("tombstone lost on reload")
+	raw, err = os.ReadFile(filepath.Join(dir, stateFileName))
+	if err != nil {
+		t.Fatal(err)
 	}
-	if len(s3.list()) != 1 {
-		t.Fatal("deleted key listed after reload")
+	if s2.Len() != 1 || strings.Contains(string(raw), old.Hash) || strings.Contains(string(raw), k2.Hash) {
+		t.Fatal("deleted keys retained")
+	}
+	s3, err := OpenStore(dir, logger)
+	if err != nil || s3.Len() != 1 {
+		t.Fatalf("reload after delete: %v", err)
+	}
+	if got, err := s3.get(k.Hash); err != nil || got.UsageNano != 700 {
+		t.Fatalf("surviving key: %+v %v", got, err)
+	}
+}
+
+func TestStoreDeleteFailureKeepsFinalUsageForRetry(t *testing.T) {
+	dir := t.TempDir()
+	s, err := OpenStore(dir, NewLogger(io.Discard))
+	if err != nil {
+		t.Fatal(err)
+	}
+	k, plain := newTestKey(t, 1)
+	if err := s.insert(k); err != nil {
+		t.Fatal(err)
+	}
+	r, err := s.reserve(k.Hash, 1000, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.setCharge(700)
+	s.dir = filepath.Join(dir, "missing")
+	if err := s.remove(k.Hash); err == nil {
+		t.Fatal("deletion succeeded without writing state")
+	}
+	if _, err := s.authenticate(plain, time.Now()); err != errUnauthorized {
+		t.Fatal("failed deletion left key usable")
+	}
+	if got, err := s.get(k.Hash); err != nil || !got.Disabled || got.UsageNano != 700 || got.ReservedNano != 0 {
+		t.Fatalf("failed deletion lost final usage: %+v %v", got, err)
+	}
+	s.dir = dir
+	if err := s.remove(k.Hash); err != nil || s.Len() != 0 {
+		t.Fatalf("retry: %v", err)
 	}
 }
 

@@ -1,6 +1,8 @@
 package keyd
 
 import (
+	"bytes"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -67,20 +69,36 @@ func TestLiveOllama(t *testing.T) {
 	body = chatBody(model, canary+" Count to three.", true)
 	body["max_tokens"] = 16
 	resp := h.raw("POST", "/v1/chat/completions", key, body)
-	data, _ := io.ReadAll(resp.Body)
+	data, err := io.ReadAll(resp.Body)
 	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK || !strings.Contains(string(data), "data: ") {
-		t.Fatalf("stream: %d %s", resp.StatusCode, data)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("stream: %d %v", resp.StatusCode, err)
+	}
+	var reported *chatUsage
+	for line := range bytes.Lines(data) {
+		payload, ok := bytes.CutPrefix(line, []byte("data:"))
+		if !ok || string(bytes.TrimSpace(payload)) == "[DONE]" {
+			continue
+		}
+		var chunk struct {
+			Usage *chatUsage `json:"usage"`
+		}
+		if err := json.Unmarshal(payload, &chunk); err != nil {
+			t.Fatal(err)
+		}
+		if chunk.Usage != nil {
+			reported = chunk.Usage
+		}
+	}
+	if reported == nil || reported.PromptTokens <= 0 || reported.CompletionTokens <= 0 {
+		t.Fatalf("missing or invalid stream usage: %+v", reported)
 	}
 	h.waitSettled(hash)
 	u2, _, _ := h.usageNano(hash)
-	if u2 <= u1 {
-		t.Fatalf("stream did not add usage: %d -> %d", u1, u2)
+	// $0.20 / $0.60 per million tokens is 200 / 600 nano-USD per token.
+	if want := reported.PromptTokens*200 + reported.CompletionTokens*600; u2-u1 != want {
+		t.Fatalf("stream charged %d nano-USD, want %d for %+v", u2-u1, want, reported)
 	}
-	// Ollama reports stream usage when asked; the charge should then be far
-	// below the worst case.
-	worst := newRate(cfg.Prices[model]).worstCase(len(mustJSON(t, body)), 16)
-	t.Logf("non-stream charge %d nano, stream charge %d nano (worst %d)", u1, u2-u1, worst)
 
 	status, out = h.mgmt("GET", "/v1/keys/"+hash, nil)
 	if status != http.StatusOK || num(t, out["data"].(map[string]any)["usage"]) <= 0 {
