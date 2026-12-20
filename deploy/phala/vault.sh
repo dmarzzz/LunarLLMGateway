@@ -11,16 +11,15 @@
 #         run/phala/secrets/phala.env (0600), the CVM's encrypted environment
 # Spends Sepolia ETH once. Safe to run again: a broadcast deployment is never
 # repeated, only finalized, and existing secrets are kept.
-# Runs on orbital-one only: scripts/ob 'bash deploy/phala/vault.sh'.
+# LUNAR_PHALA_OUT selects a separate vault directory in place of run/phala.
 set -euo pipefail
 umask 077
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 Z=$ROOT/third_party/zkapi
-BIN=${ZKAPI_BIN_DIR:-$ROOT/run/bin}
-# LUNAR_PHALA_OUT: another output directory, for a second vault (a rehearsal)
-# beside the one in run/phala. It needs its own secrets/deployer.env.
-OUT=${LUNAR_PHALA_OUT:-$ROOT/run/phala}
+BIN=${ZKAPI_BIN_DIR:-$Z/target/release}
+# Resolve before changing directories for Forge and the manifest checks.
+OUT=$(realpath -m "${LUNAR_PHALA_OUT:-$ROOT/run/phala}")
 SECRETS=$OUT/secrets
 PENDING=$OUT/deployment.json.pending
 
@@ -50,14 +49,14 @@ case "${1:-}" in
   -h|--help) sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
   *) echo "usage: vault.sh" >&2; exit 2 ;;
 esac
-[ "$(uname -s)" = Linux ] || die "runs on orbital-one only (scripts/ob 'bash deploy/phala/vault.sh')"
+[ "$(uname -s)" = Linux ] || die "requires Linux"
 for t in forge cast node openssl jq go base64; do
   command -v "$t" >/dev/null 2>&1 || die "missing on PATH: $t"
 done
-[ -x "$BIN/zkapi" ] || die "missing $BIN/zkapi (run scripts/ob 'bash scripts/build-zkapi.sh')"
+[ -f "$Z/Cargo.toml" ] || die "run git submodule update --init third_party/zkapi"
 mkdir -p "$SECRETS" "$OUT/logs"
 chmod 700 "$SECRETS"
-[ -s "$SECRETS/deployer.env" ] || die "missing run/phala/secrets/deployer.env (see --help)"
+[ -s "$SECRETS/deployer.env" ] || die "missing $SECRETS/deployer.env (see --help)"
 # shellcheck source=/dev/null
 source "$SECRETS/deployer.env"
 for v in DEPLOYER_PRIVATE_KEY ZKAPI_RPC_URL OWNER TREASURY; do
@@ -70,6 +69,13 @@ done
 # For cast. forge script and expected-codehashes.mjs take it only as a flag.
 export ETH_RPC_URL=$ZKAPI_RPC_URL
 [ "$(cast chain-id)" = "$CHAIN_ID" ] || die "ZKAPI_RPC_URL is not Sepolia ($CHAIN_ID)"
+
+# The CPU and GPU services come from the verified images. Only the local
+# signing-keys command needs a native build on the operator machine.
+if [ -z "${ZKAPI_BIN_DIR:-}" ]; then
+  (cd "$Z" && cargo build --locked --release --features zkapi-proof/dev-setup -p zkapi-cli --bin zkapi)
+fi
+[ -x "$BIN/zkapi" ] || die "missing $BIN/zkapi"
 
 # Secrets, made once.
 if [ ! -s "$SECRETS/seeds.env" ]; then
@@ -90,7 +96,7 @@ fi
 # (1) The contracts. Once the broadcast started, its log is the only record of
 # what was sent, so it is never repeated by this script.
 if [ ! -s "$OUT/deployment.json" ] && [ ! -s "$PENDING" ]; then
-  [ ! -e "$OUT/broadcast" ] || die "an earlier broadcast did not finish; inspect run/phala/broadcast and run/phala/logs/deploy.log, then move run/phala/broadcast away to deploy again"
+  [ ! -e "$OUT/broadcast" ] || die "an earlier broadcast did not finish; inspect $OUT/broadcast and $OUT/logs/deploy.log before retrying"
   # shellcheck source=/dev/null
   (set -a; . "$SECRETS/seeds.env"; set +a; "$BIN/zkapi" signing-keys) > "$OUT/signing-keys.json"
   log "deploying the vault (forge build takes about 4 minutes when cold)"
@@ -110,7 +116,7 @@ if [ ! -s "$OUT/deployment.json" ] && [ ! -s "$PENDING" ]; then
     forge build
     forge script script/Deploy.s.sol --rpc-url "$ZKAPI_RPC_URL" --broadcast \
       --gas-estimate-multiplier "$GAS_ESTIMATE_MULTIPLIER"
-  ) > "$OUT/logs/deploy.log" 2>&1 || { tail -n 40 "$OUT/logs/deploy.log" >&2; die "Deploy.s.sol failed; see run/phala/logs/deploy.log"; }
+  ) > "$OUT/logs/deploy.log" 2>&1 || { tail -n 40 "$OUT/logs/deploy.log" >&2; die "Deploy.s.sol failed; see $OUT/logs/deploy.log"; }
   mv "$Z/.demo/lunar-phala.json.pending" "$PENDING"
 fi
 unset DEPLOYER_PRIVATE_KEY
@@ -140,7 +146,7 @@ sed -e "s|https://127.0.0.1:__[A-Z_]*_PORT__|$url|g" -e "s|__PRICE_FEED__|$PRICE
       "The vault uses the single-party dev proving setup, which may have an undestroyed trapdoor.",
       "Inference keys are issued directly by the operator'\''s keyd (ephemeral_key_source direct), not by an OA org.",
       "Deposits are permissionless and no application-enforced deposit or TVL cap exists."]' > "$OUT/lunar.base.json"
-! grep -q '__[A-Z_]*__' "$OUT/lunar.base.json" || die "unrendered placeholder in run/phala/lunar.base.json"
+! grep -q '__[A-Z_]*__' "$OUT/lunar.base.json" || die "unrendered placeholder in $OUT/lunar.base.json"
 profile_args=(--finalized "$OUT/deployment.json" --deployment-id "$DEPLOYMENT_ID" --rpc-url "$url"
   --protocol-server-url "$url" --indexer-url "$url" --verifier-url "$url" --inference-base "$url/v1"
   --price-feed "$PRICE_FEED" --settlement-window-seconds "$SETTLEMENT_WINDOW_SECONDS" --fresh-slot-gas "$FRESH_SLOT_GAS")
@@ -151,7 +157,7 @@ node "$Z/scripts/deployment-profile.mjs" "${profile_args[@]}" --format clientd \
 virtual=$Z/zkapi-clientd/cmd/lunar-manifest-check/main.go
 printf '{"Replace":{"%s":"%s"}}\n' "$virtual" "$ROOT/deploy/local/manifest-check/main.go" > "$OUT/overlay.json"
 (cd "$Z/zkapi-clientd" && go run -overlay "$OUT/overlay.json" "$virtual" "$OUT/lunar.json" "$CHAIN_ID") \
-  > "$OUT/logs/manifest-check.log" 2>&1 || { cat "$OUT/logs/manifest-check.log" >&2; die "zkapi-clientd refuses run/phala/lunar.json"; }
+  > "$OUT/logs/manifest-check.log" 2>&1 || { cat "$OUT/logs/manifest-check.log" >&2; die "zkapi-clientd refuses $OUT/lunar.json"; }
 rm -f "$OUT/overlay.json"
 
 # (4) The CVM's encrypted environment.
@@ -165,5 +171,5 @@ mv "$SECRETS/phala.env.tmp" "$SECRETS/phala.env"
 
 sender=$(sed -n 's/^ZKAPI_CHALLENGE_SENDER=//p' "$SECRETS/operator.env")
 log "vault:     $(jq -r .contract_address "$OUT/lunar.json") (block $(jq -r .deploy_block "$OUT/lunar.json"))"
-log "env:       run/phala/secrets/phala.env"
+log "env:       $SECRETS/phala.env"
 log "signer:    $sender holds $(cast balance --ether "$sender") ETH; keep at least 0.6 Sepolia ETH there"

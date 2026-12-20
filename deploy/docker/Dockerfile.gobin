@@ -47,5 +47,5 @@ COPY third_party/zkapi/protocol/setup/v2-concession-dev/request.pk \
      third_party/zkapi/protocol/setup/v2-concession-dev/withdrawal.pk \
      third_party/zkapi/protocol/setup/v2-concession-dev/manifest.json \
      /srv/proofs/
-EXPOSE 18711 18712 18713 18714 18715
+EXPOSE 18711 18712 18713 18714
 ENTRYPOINT ["edge"]

@@ -3,10 +3,8 @@ package attest
 import (
 	"context"
 	"encoding/json"
-	"net"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -21,11 +19,6 @@ const (
 // /GetQuote returns as its event log.
 func fakeDstack05(t *testing.T, eventLog string) string {
 	t.Helper()
-	sock := filepath.Join(t.TempDir(), "d.sock")
-	ln, err := net.Listen("unix", sock)
-	if err != nil {
-		t.Fatal(err)
-	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /GetQuote", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
@@ -45,10 +38,7 @@ func fakeDstack05(t *testing.T, eventLog string) string {
 			"app_id": "abcd", "instance_id": "ef01", "compose_hash": composeHash(testAppCompose), "tcb_info": string(tcb),
 		})
 	})
-	srv := &http.Server{Handler: mux}
-	go srv.Serve(ln)
-	t.Cleanup(func() { srv.Close() })
-	return sock
+	return serveGuest(t, mux)
 }
 
 // fakeVerifier05 is a dstack-verifier that accepts only the quote form of the

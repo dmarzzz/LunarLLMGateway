@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# check: gofmt, go vet and go test -race for the Go module. Run on orbital-one:
-#   scripts/ob 'bash scripts/check.sh'
+# Formatting, vet and race tests for the Go module.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 unformatted="$(gofmt -l cmd internal)"

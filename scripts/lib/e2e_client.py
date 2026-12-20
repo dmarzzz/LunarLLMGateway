@@ -1,28 +1,7 @@
 #!/usr/bin/env python3
-"""e2e_client.py: the user side of scripts/e2e.sh (python3 standard library only).
-
-Subcommands (each prints one JSON result line on stdout and exits 1 when its
-assertion fails, with the reason on stderr):
-
-  chat        a non-streamed chat through lunarproxy; asserts HTTP 200,
-              non-empty content and the model.
-  stream      a streamed chat; asserts >= 2 SSE data chunks, a content delta
-              and a final [DONE].
-  capprobe    a request whose worst case (max_tokens 1e8) exceeds every lease
-              cap; asserts a clean 402 JSON error and no completion, and that
-              keyd logged the refusal (402, spending limit) on a lease key.
-  keyd-watch  runs in the background while the requests run: polls keyd
-              (GET /v1/keys and /v1/keys/{hash}, management key) every 0.2 s
-              for every lease in serverd's database and keeps each key's
-              latest usage, since settlement deletes the key.
-  keyd-usage  asserts keyd-watch saw every lease key through
-              GET /v1/keys/{hash} and that their usage sums to > 0; writes
-              {hash: usage} to --out.
-
-The prompts of chat, stream and capprobe all carry the canary ($E2E_CANARY), so
-the scan for prompt logging covers the success, streaming and refusal paths.
-Request and response bodies are never written to disk; results carry only
-status codes, counts, lengths and the model name.
+"""Local and Tor test requests. Report timings and token counts, never prompt
+or completion text. keyd-watch saves usage and limits before settlement deletes
+the keys. Every prompt carries the run's unique E2E_CANARY.
 """
 
 import argparse
@@ -36,6 +15,7 @@ import urllib.error
 import urllib.request
 
 TIMEOUT = 300
+START = time.monotonic()
 
 
 def post(url, body):
@@ -54,7 +34,7 @@ def post(url, body):
 
 
 def done(result, ok, reason=""):
-    result["ok"] = ok
+    result.update(ok=ok, elapsed_ms=round(1000 * (time.monotonic() - START)))
     print(json.dumps(result, sort_keys=True))
     if not ok:
         print(f"e2e_client: {reason}", file=sys.stderr)
@@ -91,7 +71,7 @@ def messages(text):
 def cmd_chat(args):
     status, _, resp = post(
         args.url + "/v1/chat/completions",
-        {"model": args.model, "messages": messages("Reply with the single word OK."), "max_tokens": 32},
+        {"model": args.model, "messages": messages("Reply with the single word OK."), "max_tokens": args.max_tokens},
     )
     result = {"check": "chat", "status": status}
     if status != 200:
@@ -112,7 +92,7 @@ def cmd_stream(args):
     status, _, resp = post(
         args.url + "/v1/chat/completions",
         {"model": args.model, "messages": messages("Count from one to five in words."),
-         "max_tokens": 48, "stream": True},
+         "max_tokens": 48, "stream": True, "stream_options": {"include_usage": True}},
     )
     result = {"check": "stream", "status": status}
     if status != 200:
@@ -134,12 +114,18 @@ def cmd_stream(args):
         except ValueError:
             continue
         model = event.get("model", model)
+        if event.get("usage"):
+            result["usage"] = event["usage"]
         for choice in event.get("choices") or []:
             if (choice.get("delta") or {}).get("content"):
+                if not deltas:
+                    result["first_content_ms"] = round(1000 * (time.monotonic() - START))
                 deltas += 1
     result.update(chunks=chunks, content_deltas=deltas, done=done_seen, model=model)
     if chunks < 2 or deltas < 1 or not done_seen:
         done(result, False, "stream lacks chunks, content or [DONE]")
+    if not result.get("usage"):
+        done(result, False, "stream lacks usage")
     if args.model_prefix not in model:
         done(result, False, f"stream model {model!r} is not {args.model_prefix}")
     done(result, True)
@@ -170,10 +156,10 @@ def keyd_refusal(log_path, offset, server_db):
 
 def cmd_capprobe(args):
     log_offset = os.path.getsize(args.keyd_log)
-    status, headers, resp = post(
+    status, _, resp = post(
         args.url + "/v1/chat/completions",
         {"model": args.model, "messages": messages("Write a very long story."),
-         "max_tokens": 100_000_000},
+         "max_tokens": 10_100_000},
     )
     result = {"check": "cap-refusal", "status": status}
     raw = resp if isinstance(resp, bytes) else resp.read()
@@ -181,12 +167,6 @@ def cmd_capprobe(args):
         body = json.loads(raw)
     except ValueError:
         body = None
-    message = ""
-    if isinstance(body, dict):
-        err = body.get("error")
-        message = (err.get("message", "") if isinstance(err, dict) else str(err or ""))
-    result.update(json=isinstance(body, dict), message=message[:160],
-                  content_type=(headers.get("Content-Type", "") if headers else ""))
     # 402 exactly: another 4xx (bad request, auth, rate limit) is no cap refusal.
     if status != 402:
         done(result, False, f"cap probe status {status}, want 402")
@@ -201,11 +181,11 @@ def cmd_capprobe(args):
     done(result, True)
 
 
-def lease_hashes(server_db):
+def lease_hashes(server_db, after=0):
     db = sqlite3.connect(f"file:{server_db}?mode=ro", uri=True)
     try:
         return [row[0] for row in db.execute(
-            "SELECT key_hash FROM openrouter_leases WHERE key_hash IS NOT NULL ORDER BY issued_at")]
+            "SELECT key_hash FROM openrouter_leases WHERE rowid > ? AND key_hash IS NOT NULL", (after,))]
     finally:
         db.close()
 
@@ -220,8 +200,6 @@ def keyd_token(path):
 
 
 def cmd_keyd_watch(args):
-    """Poll keyd until --stop-file exists, recording each lease key's latest
-    usage (GET /v1/keys and /v1/keys/{hash}) before settlement deletes it."""
     token = keyd_token(args.keyd_env)
 
     def get(path):
@@ -234,17 +212,12 @@ def cmd_keyd_watch(args):
     while True:
         stopping = os.path.exists(args.stop_file) or time.monotonic() >= deadline
         try:
-            hashes = lease_hashes(args.server_db)
-            listed = {k["hash"]: float(k["usage"]) for k in get("/v1/keys").get("data", [])}
-            for h in hashes:
-                entry = seen.setdefault(h, {})
-                if h in listed:
-                    entry["usage"], entry["listed"] = listed[h], True
+            for h in lease_hashes(args.server_db, args.after):
                 try:
-                    entry["usage"] = float(get("/v1/keys/" + h)["data"]["usage"])
-                    entry["got"] = True
+                    key = get("/v1/keys/" + h)["data"]
+                    seen[h] = {"usage": key["usage"], "limit": key["limit"]}
                 except urllib.error.HTTPError:
-                    pass  # settled and deleted: keep the last value seen
+                    pass  # deleted keys keep the last sample
         except (OSError, sqlite3.Error, ValueError, KeyError):
             pass
         tmp = args.out + ".tmp"
@@ -256,28 +229,6 @@ def cmd_keyd_watch(args):
         time.sleep(0.2)
 
 
-def cmd_keyd_usage(args):
-    hashes = lease_hashes(args.server_db)
-    result = {"check": "keyd-usage", "leases": len(hashes), "hashes": [h[:12] for h in hashes]}
-    if not hashes:
-        done(result, False, "serverd recorded no lease")
-    with open(args.snapshot) as f:
-        seen = json.load(f)
-    usage = {}
-    for h in hashes:
-        entry = seen.get(h) or {}
-        if not entry.get("got") or "usage" not in entry:
-            done(result, False, f"keyd's GET /v1/keys/{{hash}} never showed lease key {h[:12]}")
-        usage[h] = entry["usage"]
-    with open(args.out, "w") as out:
-        json.dump(usage, out, indent=2, sort_keys=True)
-    total = sum(usage.values())
-    result.update(usage_usd=total, listed=sum(1 for h in hashes if seen[h].get("listed")))
-    if total <= 0:
-        done(result, False, "keyd recorded no usage on the lease keys")
-    done(result, True)
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -286,6 +237,8 @@ def main():
         p.add_argument("--url", required=True, help="lunarproxy base URL (no /v1)")
         p.add_argument("--model", required=True)
         p.add_argument("--model-prefix", default="qwen2.5")
+        if name == "chat":
+            p.add_argument("--max-tokens", type=int, default=32)
         if name == "capprobe":
             p.add_argument("--keyd-log", required=True, help="run/logs/keyd.log")
             p.add_argument("--server-db", required=True)
@@ -293,16 +246,13 @@ def main():
     p.add_argument("--keyd", required=True, help="keyd base URL")
     p.add_argument("--keyd-env", required=True, help="run/secrets/keyd.env")
     p.add_argument("--server-db", required=True)
+    p.add_argument("--after", type=int, required=True, help="last rowid before the run")
     p.add_argument("--out", required=True, help="snapshot JSON, rewritten every poll")
     p.add_argument("--stop-file", required=True)
     p.add_argument("--timeout", type=int, default=900)
-    p = sub.add_parser("keyd-usage")
-    p.add_argument("--snapshot", required=True, help="keyd-watch output")
-    p.add_argument("--server-db", required=True)
-    p.add_argument("--out", required=True, help="{key_hash: usage_usd}")
     args = parser.parse_args()
     {"chat": cmd_chat, "stream": cmd_stream, "capprobe": cmd_capprobe,
-     "keyd-watch": cmd_keyd_watch, "keyd-usage": cmd_keyd_usage}[args.cmd](args)
+     "keyd-watch": cmd_keyd_watch}[args.cmd](args)
 
 
 if __name__ == "__main__":

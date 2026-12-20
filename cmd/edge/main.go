@@ -1,4 +1,4 @@
-// Command edge is the prototype's TLS front: one process, five TLS listeners
+// Command edge is the prototype's TLS front: one process, four TLS listeners
 // (the public origins the deployment manifest pins), each routing a fixed set
 // of paths to a plain-HTTP loopback backend or to static content.
 //
@@ -10,10 +10,9 @@
 //	                                     /proofs/{request.pk,withdrawal.pk,manifest.json} <- proof setup
 //	indexer  (indexer_url)               /health, /v1/tree/*   -> indexer
 //	keyd     (issuer_url, inference base) /v1/models, /v1/chat/completions,
-//	                                     /v1/keys, /v1/keys/*, /chat/model-tickets,
+//	                                     /chat/model-tickets,
 //	                                     /chat/pinned-models, /healthz -> keyd
 //	                                     /attestation          -> attest
-//	verifier (verifier_url)              /health               <- {"status":"ok","backend":"none"}
 //
 // Everything else is 404 (serverd's /metrics and /v1/dashboard/* included).
 // There is no access log; errors are logged as fixed text without URLs,
@@ -44,14 +43,13 @@ import (
 
 // Roles, one per TLS listener.
 const (
-	roleRPC      = "rpc"
-	roleServer   = "server"
-	roleIndexer  = "indexer"
-	roleKeyd     = "keyd"
-	roleVerifier = "verifier"
+	roleRPC     = "rpc"
+	roleServer  = "server"
+	roleIndexer = "indexer"
+	roleKeyd    = "keyd"
 )
 
-var roles = []string{roleRPC, roleServer, roleIndexer, roleKeyd, roleVerifier}
+var roles = []string{roleRPC, roleServer, roleIndexer, roleKeyd}
 
 // config holds the backends and static content the routes use. Backend
 // values are base URLs (http://127.0.0.1:port).
@@ -92,11 +90,10 @@ func run(args []string) error {
 	fs.StringVar(&cfg.keyd, "keyd", "127.0.0.1:18722", "keyd backend host:port")
 	fs.StringVar(&cfg.attest, "attest", "127.0.0.1:18723", "attest backend host:port")
 	listens := map[string]*string{
-		roleRPC:      fs.String("rpc-listen", "127.0.0.1:18711", "TLS listen address of the RPC origin"),
-		roleServer:   fs.String("server-listen", "127.0.0.1:18712", "TLS listen address of the protocol server origin"),
-		roleIndexer:  fs.String("indexer-listen", "127.0.0.1:18713", "TLS listen address of the indexer origin"),
-		roleKeyd:     fs.String("keyd-listen", "127.0.0.1:18714", "TLS listen address of the keyd origin"),
-		roleVerifier: fs.String("verifier-listen", "127.0.0.1:18715", "TLS listen address of the verifier origin"),
+		roleRPC:     fs.String("rpc-listen", "127.0.0.1:18711", "TLS listen address of the RPC origin"),
+		roleServer:  fs.String("server-listen", "127.0.0.1:18712", "TLS listen address of the protocol server origin"),
+		roleIndexer: fs.String("indexer-listen", "127.0.0.1:18713", "TLS listen address of the indexer origin"),
+		roleKeyd:    fs.String("keyd-listen", "127.0.0.1:18714", "TLS listen address of the keyd origin"),
 	}
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -270,19 +267,11 @@ func newMux(role string, cfg *config) (http.Handler, error) {
 		if err != nil {
 			return nil, err
 		}
-		for _, p := range []string{"/v1/models", "/v1/chat/completions", "/v1/keys", "/v1/keys/",
+		for _, p := range []string{"/v1/models", "/v1/chat/completions",
 			"/chat/model-tickets", "/chat/pinned-models", "/healthz"} {
 			mux.Handle(p, keyd)
 		}
 		mux.Handle("/attestation", attest)
-		mux.Handle("/", notFound)
-	case roleVerifier:
-		// Direct key mode has no verifier backend: only a health answer.
-		mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "application/json")
-			w.Header().Set("Cache-Control", "no-store")
-			_, _ = io.WriteString(w, `{"status":"ok","backend":"none"}`)
-		})
 		mux.Handle("/", notFound)
 	default:
 		return nil, fmt.Errorf("unknown role %q", role)

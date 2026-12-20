@@ -1,92 +1,51 @@
 # Using the gateway
 
-This guide takes you from nothing to a paid chat over Tor, and back out again.
-It is for the prototype on orbital-one. For a gateway on Phala, read
-[PHALA.md](PHALA.md#7-verify) as well: there the client needs one more
-protection.
+**Test money only. Never send real ETH.** The dev proving setup can put all
+deposits at risk. Both clients call the network `mainnet`. The manifest selects
+the actual chain. Check it before funding.
 
-**Before you start:**
+| Choose one route | Chain ID | Model | Who sees what |
+|---|---:|---|---|
+| Prototype over Tor | 31337 (Anvil) | `qwen2.5:7b` | The operator can read prompts. Mock verification checks identity only. |
+| Phala over direct TLS | 11155111 (Sepolia) | `gpt-oss-120b` | Phala's gateway sees your IP. The GPU needs separate verification. |
 
-- **Test money only.** The proving setup may have a trapdoor: whoever has it can
-  take every deposit. See the [trust model](../README.md#trust-model).
-- **The programs call our network "Ethereum Mainnet".** They know only two
-  names, and we use that slot for our test chain. Never send real ETH to the
-  address they show.
-- **The prototype has no TEE.** The operator can read your prompts.
-- **With few users, payments are not anonymous.** The operator can often work out
-  which requests are yours. See
-  [who sees what](../README.md#who-sees-what).
-
-## What you need
-
-- A Linux machine. lunarproxy builds only there, and on macOS `zkapi-clientd`
-  does not accept our certificate.
-- Tor, running, with its SOCKS port on 127.0.0.1:9050 (the default).
-- git, Go 1.25 or newer, a C compiler, `rustup`, `curl`, `jq` and `python3`.
-  The fork picks its own Rust version.
-- From the operator ([how they make these](OPERATING.md#give-someone-access)):
-
-| file | what |
-|---|---|
-| `lunar-onion.json` | the manifest: vault address, onion addresses, keys |
-| `ca.crt` | the CA that signed the gateway's certificate |
-| `mock-pubkey` | the key that signs the mock attestation |
-
-Get them over a channel you trust. Whoever can change them can send you to
-another gateway. Put them in `~/lunar/gateway`:
-
-```sh
-mkdir -p ~/lunar/bin ~/lunar/gateway
-cd ~/lunar
-ls gateway
-```
+Use a fresh Linux account or VM with Bash, git, Go 1.25+, rustup, a C compiler,
+pkg-config, OpenSSL development headers, curl, jq and Python 3. Leave local ports
+8790–8792 free. Use a separate wallet and directory for each deployment.
+Stop on any error.
 
 ## 1. Build the client
 
-You need our build of `zkapi-clientd` and of its wallet, `zkapi-walletd`. The
-stock ones know only Open Anonymity's own networks.
-
-The source is branch `lunar` of `dmarzzz/zkapi`:
+Set the repository and tag to the release you reviewed. Its submodule pins
+the wallet and client to the same zkAPI revision as the gateway.
 
 ```sh
+export LUNAR_REPO=YOUR_ORG/LunarLLMGateway
+export TAG=YOUR_TAG
+mkdir -p ~/lunar/bin ~/lunar/gateway
 cd ~/lunar
-git clone --branch lunar https://github.com/dmarzzz/zkapi.git
-```
-
-Build both programs. `zkapi-proof/dev-setup` makes the wallet accept the dev
-proving setup that our vault uses:
-
-```sh
-cd ~/lunar/zkapi
+git clone --branch "$TAG" --recurse-submodules "https://github.com/$LUNAR_REPO.git" LunarLLMGateway
+cd LunarLLMGateway
+go build -o ~/lunar/bin/lunar-verify ./cmd/lunar-verify
+cd third_party/zkapi
 cargo build --locked --release --features zkapi-proof/dev-setup -p zkapi-companion --bin zkapi-walletd
 install -m755 target/release/zkapi-walletd ~/lunar/bin/
 cd zkapi-clientd
 CGO_ENABLED=0 go build -trimpath -o ~/lunar/bin/zkapi-clientd ./cmd/zkapi-clientd
-```
 
-lunarproxy is the stock one. We tested commit `6be352de07a6`:
-
-```sh
 cd ~/lunar
-git clone https://github.com/vbuterin/lunarproxy
+git clone https://github.com/vbuterin/lunarproxy.git
 cd lunarproxy
+git checkout --detach 6be352de07a6f0f75195868c633818182b33ae50
 go build -o ~/lunar/bin/lunarproxy .
 ```
 
-## 2. Verify the attestation
+## 2. Verify and configure one route
 
-Do this before you deposit or send a prompt. It asks the gateway, over Tor, to
-sign a fresh random number together with its manifest and its onion key.
+### Prototype over Tor
 
-```sh
-cd ~/lunar
-git clone https://github.com/dmarzzz/LunarLLMGateway.git
-cd LunarLLMGateway
-go build -o ~/lunar/bin/lunar-verify ./cmd/lunar-verify
-```
-
-An onion address contains the gateway's public key. This writes that key to a
-file and checks against it:
+Run Tor on `127.0.0.1:9050`. Get [the three files](OPERATING.md#give-someone-access)
+from the operator over a trusted channel and put them in `~/lunar/gateway`.
 
 ```sh
 cd ~/lunar/gateway
@@ -98,182 +57,167 @@ HTTPS_PROXY=socks5://127.0.0.1:9050 NO_PROXY='' ~/lunar/bin/lunar-verify \
   --manifest lunar-onion.json --ca ca.crt --mock-pubkey mock-pubkey --timeout 180s
 ```
 
-Every line must say `PASS`, and the result must be:
-
-```
-RESULT: MOCK-VERIFIED (NOT A TEE)
-```
-
-This shows that the gateway holds that onion key, uses your manifest and has the
-mock key you were given. It shows **nothing** about which code runs or who can
-read your prompts. Only a gateway on Phala can show that, with the result
-`VERIFIED` from the command in [PHALA.md](PHALA.md#7-verify).
-
-If any line says `FAIL`, stop and ask the operator.
-
-## 3. Configure
-
-### The env file
-
-lunarproxy passes this file to `zkapi-clientd`. Use absolute paths and no quotes
-in it; the command below fills them in.
+Require `RESULT: MOCK-VERIFIED (NOT A TEE)`. Then write this file and skip to step 3.
 
 ```sh
 cat > ~/lunar/client.env <<END
 ZKAPI_DEPLOYMENT_MANIFEST=$HOME/lunar/gateway/lunar-onion.json
 SSL_CERT_FILE=$HOME/lunar/gateway/ca.crt
+LUNAR_BIN=$HOME/lunar/bin/zkapi-clientd
+LUNAR_TRANSPORT=tor
+LUNAR_RELAY=tor://127.0.0.1:9050
+LUNAR_MODEL=qwen2.5:7b
 END
 ```
 
-| variable | meaning |
-|---|---|
-| `ZKAPI_DEPLOYMENT_MANIFEST` | use this network instead of the built-in one |
-| `SSL_CERT_FILE` | accept certificates signed by the gateway's CA |
+### Phala over TLS
 
-### The wallet profile
+Use the GPU deployment. The CPU rehearsal has no model. You need Docker,
+`gh`, util-linux and permission to make private mounts.
+
+1. In `~/lunar/LunarLLMGateway`, create `run/phala`. Get the app ID and gateway
+   domain from the operator. Follow [From outside](PHALA.md#from-outside) to
+   fetch `ca.crt` and `manifest.json` with TLS passthrough (the `s` after the port).
+2. Get `images.env`, `app-compose.json` and the OS image hash from the same
+   release. Follow [Verify](PHALA.md#7-verify) in this checkout. Skip the second clone.
+   Check the images and compose, then run `lunar-verify` with the local verifier
+   and both pins. Require `RESULT: VERIFIED`. This checks the CPU quote, OS,
+   compose, manifest and endpoint. Check GPU evidence and earlier deployments
+   separately. An earlier deployment could have exposed the key.
+3. Write this file. **Always use `clientd.sh` for Phala**, including setup and
+   withdrawal. The wallet can otherwise accept public certificates.
 
 ```sh
-(set -a; . ~/lunar/client.env; set +a
-~/lunar/bin/zkapi-clientd --config-dir ~/lunar/wallet config --setup --network mainnet \
-  --relay-url tor://127.0.0.1:9050 --listen 127.0.0.1:8791 \
-  --zkapi-binary ~/lunar/bin/zkapi-walletd \
-  --proof-setup-dir ~/lunar/zkapi/protocol/setup/v2-concession-dev \
-  --web-search=false < /dev/null)
+cat > ~/lunar/client.env <<END
+ZKAPI_DEPLOYMENT_MANIFEST=$HOME/lunar/LunarLLMGateway/run/phala/manifest.json
+SSL_CERT_FILE=$HOME/lunar/LunarLLMGateway/run/phala/ca.crt
+SSL_CERT_DIR=/nonexistent
+LUNAR_CLIENTD=$HOME/lunar/bin/zkapi-clientd
+LUNAR_BIN=$HOME/lunar/LunarLLMGateway/deploy/phala/clientd.sh
+LUNAR_TRANSPORT=direct
+LUNAR_RELAY=
+LUNAR_MODEL=gpt-oss-120b
+END
 ```
 
-The output must name the deployment `lunar-local-31337`. When it says
-`Waiting for the local API to start...`, press Ctrl-C. The profile is saved by
-then, and the next step does the rest.
+In a separate shell, run the [CA isolation checks](PHALA.md#8-use-it) with
+`~/lunar/client.env` and the proof directory from step 3. Stop if the wrapper
+cannot mount its private directories or either wrapped program accepts a public CA.
 
-`~/lunar/wallet` now holds your wallet. **Back it up. If you lose it, you lose
-the balance.**
-
-### lunarproxy
+## 3. Check the chain and create the wallet
 
 ```sh
-~/lunar/bin/lunarproxy config \
-  --transport tor --tor-addr 127.0.0.1:9050 \
-  --zkapi-mode mainnet --zkapi-bin ~/lunar/bin/zkapi-clientd \
-  --zkapi-config-dir ~/lunar/wallet --zkapi-port 8791 \
-  --listen 127.0.0.1:8792 --env-file ~/lunar/client.env
+(
+  . ~/lunar/client.env
+  case "$LUNAR_TRANSPORT" in
+    tor) chain=31337 ;;
+    direct) chain=11155111 ;;
+  esac
+  jq -e --argjson expected "$chain" '
+    if .chain_id == $expected and .privacy_mode.ephemeral_key_source == "direct"
+    then {deployment_id, chain_id, contract_address}
+    else error("unexpected chain or key source") end' "$ZKAPI_DEPLOYMENT_MANIFEST"
+)
 ```
 
-| flag | why |
-|---|---|
-| `--transport tor`, `--tor-addr` | go through your Tor; the gateway's addresses are onions |
-| `--zkapi-mode mainnet` | the slot that the manifest replaces. `testnet` would ask for a password |
-| `--zkapi-bin` | our build, not the stock one |
-| `--zkapi-config-dir`, `--zkapi-port` | the profile above and its port |
-| `--listen 127.0.0.1:8792` | lunarproxy's default, 8790, is the wallet's port |
-| `--env-file` | the manifest and the CA |
-
-There is no flag for the onion endpoint itself. It comes from the manifest.
-
-## 4. Fund
+Match all three values against the operator's deployment and the chain ID above.
+Keep the original manifest. A new deployment does not carry over your balance.
 
 ```sh
-~/lunar/bin/lunarproxy deposit zkapi
+(
+  set -a
+  . ~/lunar/client.env
+  exec "$LUNAR_BIN" --config-dir ~/lunar/wallet config --setup --network mainnet \
+    --relay-url="$LUNAR_RELAY" --listen 127.0.0.1:8791 \
+    --zkapi-binary ~/lunar/bin/zkapi-walletd \
+    --proof-setup-dir ~/lunar/LunarLLMGateway/third_party/zkapi/protocol/setup/v2-concession-dev \
+    --web-search=false < /dev/null
+)
 ```
 
-It prints an address and the minimum, about 0.006 ETH. Send the address to the
-operator, who has the test chain's ETH and
-[sends you some](OPERATING.md#fund-a-user). Leave the command running: it sees
-the money arrive and deposits it. Over Tor that took us 16 minutes.
-
-It is done when it prints `== zkAPI deposit complete`. If it stops early, run the
-same command again; it continues where it was.
-
-## 5. Chat
+Check the printed deployment ID. Press Ctrl-C at `Waiting for the local API to start...`.
+The profile is saved. **Back up `~/lunar/wallet` privately.**
 
 ```sh
-~/lunar/bin/lunarproxy start
+(
+  . ~/lunar/client.env
+  LUNARPROXY_CONFIG=~/lunar/proxy.json ~/lunar/bin/lunarproxy config \
+    --transport "$LUNAR_TRANSPORT" --tor-addr 127.0.0.1:9050 \
+    --zkapi-mode mainnet --zkapi-bin "$LUNAR_BIN" \
+    --zkapi-config-dir ~/lunar/wallet --zkapi-port 8791 \
+    --listen 127.0.0.1:8792 --env-file ~/lunar/client.env
+)
 ```
 
-Leave it running. When it prints `zkapi: daemon ready`, use another terminal:
+## 4. Fund and chat
 
 ```sh
-curl -s http://127.0.0.1:8792/v1/chat/completions \
-  -H 'Content-Type: application/json' \
-  -d '{"model":"qwen2.5:7b","messages":[{"role":"user","content":"hi"}]}' | jq .
+LUNARPROXY_CONFIG=~/lunar/proxy.json ~/lunar/bin/lunarproxy deposit zkapi
 ```
 
-Any OpenAI-style app works with the base URL `http://127.0.0.1:8792/v1` and the
-model `qwen2.5:7b`. That is the model of the prototype. A gateway from
-`deploy/phala/compose.yml` serves `gpt-oss-120b`; `/v1/models` lists what a
-gateway has.
-
-What to expect:
-
-- The first answer takes about a minute over Tor. A new conversation gets a new
-  proof, key and Tor circuit, so its first answer is slow as well.
-- The model costs $0.05 per million input tokens and $0.10 per million output
-  tokens, at a fixed $3000 per ETH.
-- An answer is at most 1024 tokens long, even if you ask for more with
-  `max_tokens`.
-- One key can spend at most 0.00005 ETH. A request that could cost more, for
-  example with a huge `max_tokens`, gets a 402 error and costs nothing.
-- Requests that continue a conversation within 60 seconds can share a key, so the
-  operator sees that they belong together.
-- lunarproxy prints the first words of each prompt on your terminal. If you
-  redirect its output to a file, they are in that file.
-
-## 6. Withdraw
-
-You always withdraw the whole private balance. Keep `lunarproxy start` running
-and use another terminal. Ask for a quote first, with your own address for
-`0xYOUR_ADDRESS`:
+Use the printed minimum and address. For Anvil, ask the
+[operator to fund it](OPERATING.md#fund-a-user). For Sepolia, send **Sepolia
+test ETH only**. The Tor deposit took 16 minutes in our RC4 test. Wait for
+`== zkAPI deposit complete` and update your backup. If interrupted, rerun
+the deposit command with the same wallet.
 
 ```sh
-lunar_withdraw() {
-  (set -a; . ~/lunar/client.env; set +a
-  ~/lunar/bin/zkapi-clientd --config-dir ~/lunar/wallet withdraw "$@")
-}
+LUNARPROXY_CONFIG=~/lunar/proxy.json ~/lunar/bin/lunarproxy start
+```
+
+Leave it running. At `zkapi: daemon ready`, open another terminal. Use a
+non-sensitive prompt because lunarproxy prints the start of it locally.
+
+```sh
+(
+  . ~/lunar/client.env
+  jq -nc --arg model "$LUNAR_MODEL" \
+    '{model:$model,stream:true,stream_options:{include_usage:true},
+      messages:[{role:"user",content:"Say hi."}]}' |
+    curl -sS -N http://127.0.0.1:8792/v1/chat/completions \
+      -H 'Content-Type: application/json' --data-binary @-
+)
+```
+
+### What you can be charged
+
+| Model | Input / million | Output / million | Max output tokens |
+|---|---:|---:|---:|
+| `qwen2.5:7b` | $0.05 | $0.10 | 1,024 |
+| `gpt-oss-120b` | $0.10 | $0.50 | 4,096 |
+
+- Both use tier 1. At the local $3,000/ETH rate the wallet authorizes
+  **333,334 gwei** (about $1) for a key. The 50,000 gwei setting is a floor
+  on that authorization. Sepolia uses a variable rate.
+- Normally the bill uses reported tokens. **Missing usage can cost the full
+  reservation**, even with `[DONE]`. That counts request bytes plus 64 as input
+  tokens and the full allowed output. A dropped connection may still cost money.
+- HTTP 402 can mean the requested maximum exceeds the remaining budget.
+  Reduce `max_tokens`. Eligible requests within 60 seconds may reuse a key
+  and be linked. A fresh proof takes additional time.
+
+## 5. Withdraw
+
+Keep lunarproxy running. Request a quote for the entire private balance.
+Replace `0xYOUR_ADDRESS` with your address on the same test chain.
+
+```sh
+lunar_withdraw() (
+  set -a
+  . ~/lunar/client.env
+  exec "$LUNAR_BIN" --config-dir ~/lunar/wallet withdraw "$@"
+)
 lunar_withdraw --to 0xYOUR_ADDRESS --fees wallet
 ```
 
-Nothing is sent yet. Check the amount and the destination. The output ends with
-the command to approve; run it through the same function:
+If a key is settling, wait about six minutes and retry. The funded address pays
+gas and signs a public withdrawal. Timing and totals can link your requests,
+deposit and destination, especially with few users. Check the quote and replace
+`QUOTE_ID` before approving.
 
 ```sh
 lunar_withdraw --approve QUOTE_ID
 ```
 
-It is done when it prints `complete`. To see the state or to continue after an
-interruption:
-
-```sh
-lunar_withdraw --fees wallet
-lunar_withdraw --resume
-```
-
-- If there is no quote because a request is still settling, wait about 6 minutes
-  and ask again. Keys live for 5 minutes.
-- The address you funded pays the network fee. If the quote asks for more ETH
-  there, the operator can send it as before.
-- **A withdrawal is public.** That same address signs it, so anyone who reads the
-  chain can connect your deposit with your destination.
-- **A withdrawal can connect your requests to you.** The payment proofs do not
-  name your deposit, but deposit minus payout is exactly what you spent. With few
-  users, the operator can match that total, or the time you deposit and withdraw,
-  to the requests in its logs. If you are the only depositor, it knows without
-  matching. Since you always withdraw everything, you cannot hide the total.
-  Waiting before you withdraw blurs only the timing.
-- Our tests withdraw on the box itself. Over Tor this is the same command, but we
-  have not tested it.
-
-If the operator is gone or refuses, zkAPI can also exit directly through the
-vault, with `--escape`. On this prototype the operator also runs the chain, so
-that helps only on a public chain.
-
-## If something fails
-
-| what you see | cause |
-|---|---|
-| `zkapi-walletd companion is not installed` | the path in `--zkapi-binary` is wrong |
-| `x509: certificate signed by unknown authority` | `SSL_CERT_FILE` is missing or is not the operator's current `ca.crt` |
-| the manifest `does not match` | the operator made a new deployment or new onion addresses. Get the new files and start with a new `--config-dir`. Balances do not move to a new deployment |
-| `tor is not reachable` | Tor is not running, or not on the `--tor-addr` port |
-| HTTP 402 | the request could cost more than the key's cap. Lower `max_tokens` |
-| HTTP 502 with code `upstream_error` | a read of the gateway or its chain failed before your question was sent. Nothing was charged. Send it again |
-| HTTP 502 with code `inference_transport_failed` | the connection to the model broke. If your question had already been sent, it may have been charged. It is never sent twice by itself |
-| no connection to the onions | check the [gateway's status](OPERATING.md#status) with the operator |
+Wait for `complete`. Use `lunar_withdraw --resume` after an interruption.
+RC4 completed full withdrawals on Anvil over both loopback and Tor.

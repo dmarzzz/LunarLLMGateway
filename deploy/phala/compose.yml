@@ -53,7 +53,7 @@ services:
   # this CVM's URLs, keyd's config. Runs on every boot, changes nothing twice.
   init:
     <<: *service
-    image: ghcr.io/dmarzzz/lunar-sidecar@sha256:__SIDECAR_DIGEST__
+    image: ghcr.io/__OWNER__/lunar-sidecar@sha256:__SIDECAR_DIGEST__
     command: ["init"]
     restart: "no"
     environment:
@@ -146,7 +146,7 @@ services:
 
   indexer:
     <<: *service
-    image: ghcr.io/dmarzzz/lunar-zkapi@sha256:__ZKAPI_DIGEST__
+    image: ghcr.io/__OWNER__/lunar-zkapi@sha256:__ZKAPI_DIGEST__
     command: ["indexer"]
     environment:
       <<: *lease
@@ -173,7 +173,7 @@ services:
   # and one that serverd already has open is left as it is.
   db-init:
     <<: *service
-    image: ghcr.io/dmarzzz/lunar-zkapi@sha256:__ZKAPI_DIGEST__
+    image: ghcr.io/__OWNER__/lunar-zkapi@sha256:__ZKAPI_DIGEST__
     command: ["db-init"]
     restart: "no"
     environment: *lease
@@ -188,7 +188,7 @@ services:
   # only and is reachable by the challenger only.
   signer:
     <<: *service
-    image: ghcr.io/dmarzzz/lunar-signer@sha256:__SIGNER_DIGEST__
+    image: ghcr.io/__OWNER__/lunar-signer@sha256:__SIGNER_DIGEST__
     networks: [signing]
     entrypoint: ["/bin/sh", "-ec"]
     command:
@@ -232,7 +232,7 @@ services:
   # Must be healthy before the first deposit (docs/PHALA.md, "Check").
   challenger:
     <<: *service
-    image: ghcr.io/dmarzzz/lunar-zkapi@sha256:__ZKAPI_DIGEST__
+    image: ghcr.io/__OWNER__/lunar-zkapi@sha256:__ZKAPI_DIGEST__
     command: ["challenger"]
     networks: [backend, signing]
     environment:
@@ -311,7 +311,7 @@ services:
 
   keyd:
     <<: *service
-    image: ghcr.io/dmarzzz/lunar-keyd@sha256:__KEYD_DIGEST__
+    image: ghcr.io/__OWNER__/lunar-keyd@sha256:__KEYD_DIGEST__
     command: ["--config", "/config/keyd.json"]
     networks: [backend, models]
     environment:
@@ -323,27 +323,16 @@ services:
       init:
         condition: service_completed_successfully
     healthcheck:
-      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:18722/healthz"]
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:18722/readyz"]
+      start_period: 3600s
       interval: 30s
       timeout: 6s
       retries: 3
 
-  # serverd's way to keyd's public origin: a CONNECT proxy that takes exactly
-  # that name and leads to the edge, without leaving the CVM.
-  shim:
-    <<: *service
-    image: ghcr.io/dmarzzz/lunar-sidecar@sha256:__SIDECAR_DIGEST__
-    command: ["shim"]
-    volumes:
-      - config:/config:ro
-    depends_on:
-      init:
-        condition: service_completed_successfully
-
   # zkapi serverd in direct key mode against keyd.
   serverd:
     <<: *service
-    image: ghcr.io/dmarzzz/lunar-zkapi@sha256:__ZKAPI_DIGEST__
+    image: ghcr.io/__OWNER__/lunar-zkapi@sha256:__ZKAPI_DIGEST__
     command: ["server"]
     environment:
       <<: *lease
@@ -365,10 +354,8 @@ services:
         condition: service_started
       keyd:
         condition: service_started
-      shim:
-        condition: service_started
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "-m", "5", "-o", "/dev/null", "http://127.0.0.1:18720/health"]
+      test: ["CMD-SHELL", "curl -fsS -m 5 http://127.0.0.1:18720/health | grep -Eq '\"status\": *\"ok\"'"]
       interval: 30s
       timeout: 6s
       retries: 3
@@ -378,7 +365,7 @@ services:
   # nonce). The endpoint key is the edge's TLS key, or keyd's onion key.
   attest:
     <<: *service
-    image: ghcr.io/dmarzzz/lunar-attest@sha256:__ATTEST_DIGEST__
+    image: ghcr.io/__OWNER__/lunar-attest@sha256:__ATTEST_DIGEST__
     entrypoint: ["/bin/sh", "-ec"]
     command:
       - |
@@ -405,7 +392,7 @@ services:
   # http to them and gets an error, so no request can skip the passthrough.
   edge:
     <<: *service
-    image: ghcr.io/dmarzzz/lunar-edge@sha256:__EDGE_DIGEST__
+    image: ghcr.io/__OWNER__/lunar-edge@sha256:__EDGE_DIGEST__
     command:
       - --cert=/tls/leaf.crt
       - --key=/tls/leaf.key
@@ -420,13 +407,11 @@ services:
       - --server-listen=0.0.0.0:18712
       - --indexer-listen=0.0.0.0:18713
       - --keyd-listen=0.0.0.0:18714
-      - --verifier-listen=0.0.0.0:18715
     ports:
       - "18711:18711"
       - "18712:18712"
       - "18713:18713"
       - "18714:18714"
-      - "18715:18715"
     networks:
       backend:
         ipv4_address: 172.30.77.10
@@ -452,7 +437,7 @@ services:
   # The keys are made inside the CVM and stay on its encrypted disk.
   onion:
     <<: *service
-    image: ghcr.io/dmarzzz/lunar-sidecar@sha256:__SIDECAR_DIGEST__
+    image: ghcr.io/__OWNER__/lunar-sidecar@sha256:__SIDECAR_DIGEST__
     command: ["onion"]
     environment:
       EDGE_IP: 172.30.77.10

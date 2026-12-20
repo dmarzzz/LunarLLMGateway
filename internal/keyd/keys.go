@@ -57,7 +57,7 @@ func bearerToken(r *http.Request) (string, bool) {
 
 // usable reports whether a key may be spent at now.
 func (k *Key) usable(now time.Time) bool {
-	return !k.Deleted && !k.Disabled && now.Before(k.ExpiresAt)
+	return !k.Disabled && now.Before(k.ExpiresAt)
 }
 
 // authenticate maps a plaintext key to its hash, rejecting unknown, deleted,

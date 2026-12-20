@@ -109,17 +109,8 @@ case "${1:-}" in
     ;;
   server)
     need ZKAPI_RPC_URL ZKAPI_STATE_SEED ZKAPI_CLEAR_SEED ZKAPI_OPENROUTER_MANAGEMENT_KEY KEYD_BASE
-    # serverd hands KEYD_BASE/v1 to every client as the lease's inference base,
-    # so it must be keyd's public https origin. The shim carries serverd's own
-    # calls to that name straight to the edge; everything else (the chain RPC,
-    # the indexer) bypasses the shim, which would refuse it. ca-bundle.crt is
-    # the public roots plus the CVM's own CA.
-    rpc_host=${ZKAPI_RPC_URL#*://}
-    rpc_host=${rpc_host%%[/?#]*}
-    rpc_host=${rpc_host##*@}
-    rpc_host=${rpc_host%%:*}
-    export HTTPS_PROXY=http://shim:18757 NO_PROXY="$rpc_host,indexer,localhost,127.0.0.1"
-    export SSL_CERT_FILE="$CONFIG/ca-bundle.crt"
+    # Management stays on the private Docker network. Only clients dial KEYD_BASE.
+    export NO_PROXY=keyd,indexer,localhost,127.0.0.1
     # The RPC URL may carry a provider key: passed in the environment.
     export ZKAPI_NATIVE_BILLING_RPC_URL="$ZKAPI_RPC_URL"
     unset ZKAPI_RPC_URL https_proxy no_proxy || true
@@ -131,7 +122,7 @@ case "${1:-}" in
       --openrouter-lease-ttl-seconds "$LEASE_TTL" --openrouter-settlement-grace-seconds "$SETTLEMENT_GRACE" \
       --openrouter-settlement-deadline-seconds "$SETTLEMENT_DEADLINE" \
       --deployment "$CONFIG/trusted.json" --db-path "$DATA/server.db" \
-      --openrouter-api-base "$KEYD_BASE"
+      --openrouter-api-base http://keyd:18722 --openrouter-inference-base "$KEYD_BASE/v1"
     ;;
   *)
     echo "usage: zkapi-run indexer|db-init|challenger|server" >&2

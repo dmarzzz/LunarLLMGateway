@@ -134,21 +134,17 @@ func TestRouting(t *testing.T) {
 		roleKeyd: {
 			{"GET", "/v1/models", 200, "keyd"},
 			{"POST", "/v1/chat/completions", 200, "keyd"},
-			{"POST", "/v1/keys", 200, "keyd"},
-			{"GET", "/v1/keys/abc", 200, "keyd"},
+			{"POST", "/v1/keys", 404, ""},
+			{"GET", "/v1/keys/abc", 404, ""},
 			{"GET", "/chat/model-tickets", 200, "keyd"},
 			{"GET", "/chat/pinned-models", 200, "keyd"},
 			{"GET", "/healthz", 200, "keyd"},
+			{"GET", "/readyz", 404, ""},
 			{"GET", "/attestation?nonce=00", 200, "attest"},
 			{"GET", "/metrics", 404, ""},
 			{"GET", "/v1/dashboard/x", 404, ""},
 			{"GET", "/foo", 404, ""},
 			{"GET", "/v2/auth", 404, ""},
-		},
-		roleVerifier: {
-			{"GET", "/health", 200, ""},
-			{"GET", "/foo", 404, ""},
-			{"GET", "/metrics", 404, ""},
 		},
 	}
 	for role, routes := range cases {
@@ -307,19 +303,6 @@ func TestRPCForwarded(t *testing.T) {
 				t.Errorf("header %s = %q reached the node", k, v)
 			}
 		}
-	}
-}
-
-func TestVerifierHealth(t *testing.T) {
-	f := newFixture(t)
-	h, _ := newMux(roleVerifier, f.cfg)
-	rec := do(t, h, "GET", "/health")
-	var got map[string]string
-	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
-		t.Fatal(err)
-	}
-	if got["status"] != "ok" || got["backend"] != "none" {
-		t.Errorf("verifier health %v", got)
 	}
 }
 
