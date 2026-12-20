@@ -31,7 +31,7 @@ services as `scripts/stack-up.sh` does.
 | signer | `signer` | own network; the only holder of the challenge key |
 | challenger | `challenger` | |
 | keyd | `keyd` | upstream is vLLM |
-| Ollama | `vllm` | Qwen2.5-7B-Instruct pinned by commit, served as `qwen2.5:7b` |
+| Ollama | `vllm` | gpt-oss-120b pinned by commit, served as `gpt-oss-120b`. It reasons before it answers, and the reasoning counts as output, so the answer limit is 4096 tokens |
 | serverd | `serverd` | |
 | CONNECT shim (`onion-up.sh`) | `shim` | serverd reaches keyd's public name without leaving the CVM |
 | attest | `attest` | dstack backend |
@@ -313,7 +313,7 @@ phala deploy --cvm-id "$CVM" \
 `--no-public-logs` must be there, since the CLI's default is public. The logs
 hold no prompts, but they show when requests come in, and on a public port.
 
-The first boot pulls the vLLM image and 15 GB of weights. Until that is done,
+The first boot pulls the vLLM image and 65 GB of weights. Until that is done,
 everything but chat works.
 
 ## 6. Check

@@ -198,7 +198,9 @@ curl -s http://127.0.0.1:8792/v1/chat/completions \
 ```
 
 Any OpenAI-style app works with the base URL `http://127.0.0.1:8792/v1` and the
-model `qwen2.5:7b`.
+model `qwen2.5:7b`. That is the model of the prototype. A gateway from
+`deploy/phala/compose.yml` serves `gpt-oss-120b`; `/v1/models` lists what a
+gateway has.
 
 What to expect:
 

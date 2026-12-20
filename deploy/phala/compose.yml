@@ -72,11 +72,11 @@ services:
           "listen": "0.0.0.0:18722",
           "state_dir": "/data",
           "upstream_base": "http://vllm:8000/v1",
-          "default_max_tokens": 1024,
+          "default_max_tokens": 4096,
           "prices": {
-            "qwen2.5:7b": {"input_usd_per_mtok": 0.05, "output_usd_per_mtok": 0.1}
+            "gpt-oss-120b": {"input_usd_per_mtok": 0.1, "output_usd_per_mtok": 0.5}
           },
-          "tiers": {"qwen2.5:7b": 1},
+          "tiers": {"gpt-oss-120b": 1},
           "models_public": true
         }
     volumes:
@@ -262,10 +262,10 @@ services:
       start_period: 300s
 
   # >>> gpu (render.sh --cpu drops this block)
-  # The model, in Ollama's place and under Ollama's name for it, so keyd's
-  # prices and the clients' model ids stay the same. Weights are pinned by
-  # commit. Prefix caching is off: it is shared between users, and its timing
-  # tells one user what another one sent.
+  # The model, in Ollama's place. Weights are pinned by commit. The served
+  # name is the one in keyd's prices and tiers above. Prefix caching is off:
+  # it is shared between users, and its timing tells one user what another
+  # one sent.
   vllm:
     <<: *service
     image: vllm/vllm-openai:v0.35.0@sha256:626d4b152473e627bf5e90e91e4e37a654e9e3701c27926e89acec55a6cc3c56
@@ -275,10 +275,10 @@ services:
     networks: [models]
     shm_size: 8g
     command:
-      - Qwen/Qwen2.5-7B-Instruct
-      - --revision=a09a35458c702b33eeacc393d103063234e8bc28
-      - --tokenizer-revision=a09a35458c702b33eeacc393d103063234e8bc28
-      - --served-model-name=qwen2.5:7b
+      - openai/gpt-oss-120b
+      - --revision=b5c939de8f754692c1647ca79fbf85e8c1e70f8a
+      - --tokenizer-revision=b5c939de8f754692c1647ca79fbf85e8c1e70f8a
+      - --served-model-name=gpt-oss-120b
       - --host=0.0.0.0
       - --port=8000
       - --max-model-len=32768
@@ -305,8 +305,8 @@ services:
       interval: 30s
       timeout: 10s
       retries: 5
-      # The first boot downloads 15 GB of weights.
-      start_period: 1800s
+      # The first boot downloads 65 GB of weights.
+      start_period: 3600s
   # <<< gpu
 
   keyd:
