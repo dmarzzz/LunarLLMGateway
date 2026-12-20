@@ -1,10 +1,11 @@
-# scripts/lib/e2e-common.sh: shared helpers of scripts/e2e.sh. Sourced (not
+# shellcheck shell=bash disable=SC2034 # also sourced by the two integration suites
+# scripts/lib/e2e-common.sh: shared helpers for both e2e paths. Sourced (not
 # run) after ROOT is set; it sources deploy/local/stack.lib.sh (and with it
 # chain.env and stack.env) for the operator stack's ports and run/ layout.
 #
-# Everything the e2e user side owns lives under run/e2e/. A process is "ours"
+# Everything the e2e user side owns lives under run/e2e/ or run/e2e-tor/. A process is "ours"
 # only when its /proc/<pid>/comm is lunarproxy, zkapi-clientd or
-# zkapi-walletd and its command line names a path under run/e2e/; nothing
+# zkapi-walletd and its command line names a path under that directory; nothing
 # else (the lunarproxy-* user services, ~/lunarproxy, other users) is ever
 # signalled.
 
@@ -147,4 +148,103 @@ walletd_get() {
 # private_balance_gwei: the wallet's current private balance (gwei).
 private_balance_gwei() {
   walletd_get /wallet/status | jq -er '.note.current_balance | select(type == "number") | floor'
+}
+
+# stop RESULT-NAME DETAIL: record a failure that makes the rest meaningless.
+stop() {
+  fail "$1" "$2"
+  exit 1
+}
+
+# Record any existing lunarproxy services so the test can verify they survived.
+host_services() {
+  local u
+  for u in lunarproxy-direct lunarproxy-ollama; do
+    printf '%s=%s ' "$u" "$(systemctl --user show -p MainPID --value "$u.service" 2>/dev/null || echo none)"
+  done
+}
+
+lp() {
+  env HOME="$LP_HOME" XDG_RUNTIME_DIR="$LP_HOME/run" LUNARPROXY_CONFIG="$LP_CONFIG" "$LP_BIN" "$@"
+}
+lp_bg() {
+  (
+    exec env HOME="$LP_HOME" XDG_RUNTIME_DIR="$LP_HOME/run" LUNARPROXY_CONFIG="$LP_CONFIG" setsid "$LP_BIN" "$@"
+  ) >> "$TRANSCRIPT" 2>&1 < /dev/null &
+}
+
+banner_address() { sed -n 's/^  address: \(0x[0-9a-fA-F]\{40\}\)$/\1/p' "$TRANSCRIPT" | tail -1; }
+
+CLIENT=$ROOT/scripts/lib/e2e_client.py
+LIVE_DB=$RUN/zkapi/server.db
+watch_pid=
+REPLIES=()
+
+# Only include rows created by this run. No one else may pay during a test.
+start_watcher() {
+  E2E_CANARY="e2e-$(python3 -c 'import uuid; print(uuid.uuid4())')"
+  export E2E_CANARY
+  LEASE_START=$(python3 - "$LIVE_DB" <<'PY'
+import sqlite3, sys
+db = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
+print(db.execute("SELECT COALESCE(MAX(rowid), 0) FROM openrouter_leases").fetchone()[0])
+PY
+)
+  python3 "$CLIENT" keyd-watch --keyd "http://127.0.0.1:$KEYD_PORT" --keyd-env "$RUN/secrets/keyd.env" \
+    --server-db "$LIVE_DB" --after "$LEASE_START" --out "$RESULTS/keyd_usage.json" \
+    --stop-file "$RESULTS/keyd_watch.stop" --timeout 3600 &
+  watch_pid=$!
+}
+
+stop_watcher() {
+  [ -n "$watch_pid" ] || return 0
+  sleep 1 # let the last completion settle in keyd before taking the final sample
+  touch "$RESULTS/keyd_watch.stop"
+  wait "$watch_pid" || fail keyd-watch "could not read key usage"
+  watch_pid=
+}
+
+check_client() {
+  local name=$1
+  shift
+  if python3 "$CLIENT" "$@" --url "http://$LP_LISTEN" --model "$MODEL" > "$RESULTS/$name.json" 2>"$RESULTS/$name.err"; then
+    if [ "$1" != capprobe ]; then REPLIES+=("$RESULTS/$name.json"); fi
+    pass "$name" "$(jq -r '"HTTP \(.status), \(.elapsed_ms) ms"' "$RESULTS/$name.json")"
+  else
+    fail "$name" "$(cat "$RESULTS/$name.err")"
+  fi
+}
+
+check_settlement() {
+  local out=$RESULTS/settlement.json
+  e2e_log "waiting for settlement (up to 600s)"
+  if python3 "$ROOT/tests/e2e/assert_settlement.py" --timeout 600 --after "$LEASE_START" \
+    --server-db "$LIVE_DB" --profile "$ZK_PROFILE" --wallet "http://127.0.0.1:$WALLET_PORT" \
+    --keyd-usage "$RESULTS/keyd_usage.json" --b0 "$B0" --charge-floor "$REQUEST_CHARGE_CAP" \
+    --replies "${REPLIES[@]}" > "$out" 2>"$RESULTS/settlement.err"; then
+    pass keyd-usage "$(jq -r '"\(.usage_nano_usd) nano-USD from reported tokens, key limit $\(.leases[0].limit_usd)"' "$out")"
+    pass settlement "$(jq -r '"\(.lease_count) leases, \(.leases[0].bound_gwei) gwei authorized per lease, \(.charge_total_gwei) gwei charged in total"' "$out")"
+    pass balance-delta "$(jq -r '"B0 \(.b0_gwei) - B1 \(.b1_gwei) = \(.balance_delta_gwei) gwei"' "$out")"
+  else
+    fail settlement "$(cat "$RESULTS/settlement.err")"
+    fail balance-delta "not verified (settlement failed)"
+  fi
+}
+
+# A single scan must find the planted control and no other plaintext copy.
+# Files that vanish during the scan are temporary files of the live stack.
+check_canary() {
+  local control=$E2E/canary-control errors=$RESULTS/scan.err hits
+  printf 'control %s\n' "$E2E_CANARY" > "$control"
+  : > "$errors"
+  hits=$(LC_ALL=C find "$RUN" -path "$LP_SRC" -prune -o -type f -print0 2>> "$errors" \
+    | LC_ALL=C xargs -0 -r grep -laF -e "$E2E_CANARY" -- 2>> "$errors" | grep -vxF "$TRANSCRIPT" || true)
+  rm -f "$control"
+  if [ "${#E2E_CANARY}" -lt 40 ] || [ "$hits" != "$control" ]; then
+    fail no-prompt-logging "expected the control file alone, found: $hits"
+  elif grep -qv ': No such file or directory$' "$errors"; then
+    fail no-prompt-logging "could not scan every file, see $errors"
+  else
+    pass no-prompt-logging "only control matched under run/ (clone and test transcript excluded)"
+  fi
 }

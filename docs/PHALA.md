@@ -1,22 +1,19 @@
 # Running the gateway on Phala
 
-The runbook for one LunarLLMGateway operator stack inside one Phala CVM: TLS
-ends in the CVM, the model runs on a confidential H200, and
-[lunar-verify](../cmd/lunar-verify/main.go) shows a user which code answers.
+Run one gateway per vault on Sepolia. **Use test ETH only.** The CPU
+rehearsal checks deployment and attestation without inference. The GPU
+version adds a local vLLM server. Both machines incur charges.
 
-Written on 2026-12-18 for phala CLI 1.3.1. **Nothing here has run on Phala
-yet.** The section [What was tested](#what-was-tested) says what did run and
-where. The steps that spend money are marked **$**.
+1. [Prepare a signed release](#1-release) from a clean Linux checkout.
+2. [Create your vault](#2-vault) and fund the challenge signer.
+3. [Choose the paid route](#3-choose-tls-or-onion), rehearse on CPU,
+   then [attach to an H200](#attach-the-stack).
+4. [Check the services](#6-check), [verify the deployment](#7-verify)
+   and [test a paid chat](#8-use-it) before inviting users.
 
-Pick the path first:
-
-| path | machine | what you get | cost |
-|---|---|---|---|
-| rehearsal | CPU CVM, `tdx.medium` | everything but the model; a chat ends in a backend error | $0.116/h plus disk |
-| production | GPU rental, H200 x1 | the full gateway | $5.50/h, $132 upfront |
-
-Do the rehearsal first. It finds problems with images, env, TLS and attestation
-for cents.
+This checkout needs a new tagged build. RC3 and earlier images predate
+the split between private key management and public inference. A successful
+CPU check says nothing about GPU confidentiality or completion quality.
 
 ## What runs where
 
@@ -32,8 +29,7 @@ services as `scripts/stack-up.sh` does.
 | challenger | `challenger` | |
 | keyd | `keyd` | upstream is vLLM |
 | Ollama | `vllm` | gpt-oss-120b pinned by commit, served as `gpt-oss-120b`. It reasons before it answers, and the reasoning counts as output, so the answer limit is 4096 tokens |
-| serverd | `serverd` | |
-| CONNECT shim (`onion-up.sh`) | `shim` | serverd reaches keyd's public name without leaving the CVM |
+| serverd | `serverd` | manages keys at `http://keyd:18722` and advertises the manifest’s public inference URL |
 | attest | `attest` | dstack backend |
 | edge | `edge` | the only published ports |
 | Tor (`onion-up.sh`) | `onion` | three onion services |
@@ -47,7 +43,6 @@ The public URLs are `https://<app-id>-<port>s.<gateway>`:
 | 18712 | server, `/config.json` (the manifest), proof files |
 | 18713 | indexer |
 | 18714 | keyd: inference and `/attestation` |
-| 18715 | verifier |
 
 **The `s` after the port matters.** It tells Phala's gateway to pass TLS through
 to the CVM. Without it, TLS ends in Phala's gateway, which can then read the
@@ -102,94 +97,55 @@ helps today:
 
 ## Prerequisites
 
-1. A Phala Cloud account with credit. An H200 needs $132 at once.
-2. On the Mac: Node 24, Go, `jq`, `openssl`, `python3`. Docker is optional.
-3. `scripts/ob` working. `run/bin/zkapi` on orbital-one, from
-   `scripts/ob 'bash scripts/build-zkapi.sh'`.
-4. A Sepolia RPC URL with your own provider key.
-5. Two Sepolia accounts: a funded deployer, and a vault owner whose key is kept
-   offline. The owner can pause the vault.
-6. The repository at `github.com/dmarzzz/LunarLLMGateway`, and the commit of
-   `third_party/zkapi` pushed to `dmarzzz/zkapi`. The image build checks out both.
-   **It must be public before the first tag:** GitHub signs image attestations for
-   a private repository only on Enterprise Cloud, and the release fails without.
+Use Linux with the [build tools](BUILD.md#box-toolchain) plus the GitHub CLI
+(`gh auth login`). You can skip Tor, Anvil and a local model for this path.
+Docker Compose adds a local syntax check. Keep the working directory private.
+The ignored `run/` directory will contain wallet keys.
 
-Log in once. The CLI stores the token in your home directory; in scripts set
-`PHALA_CLOUD_API_KEY` instead.
+You need a Phala Cloud account with credit, a Sepolia RPC, a funded Sepolia
+deployer and a vault owner address. Keep the owner's key offline.
 
 ```sh
-phala() { npx -y phala@1.3.1 "$@"; }   # used in all commands below
+phala() { npx -y phala@1.3.1 "$@"; }
 phala login
 phala status
 ```
 
-Run all commands from the repository root. `run/` is never committed, and
-`scripts/ob` does not sync it.
-
 ## 1. Release
 
-A tag starts `.github/workflows/images.yml`. It lints, builds six linux/amd64
-images, pushes them to GHCR, has GitHub sign an attestation for each digest, and
-collects the digests.
+Choose a tag that includes `deploy/phala/prepare.sh`. For your own build,
+fork the repository, enable Actions, then push a fresh version tag on your
+fork at the commit you reviewed. For example, use `git tag v0.1.0` followed
+by `git push origin v0.1.0` on a fork without that tag. Check that the `images` workflow succeeded
+and the six `lunar-*` GHCR packages are public. Your fork must be able to
+issue GitHub artifact attestations. The pinned zkAPI commit must be fetchable.
 
-The lint job also sends 3000 streams through the edge, and builds nothing if one
-is cut short. `cmd/edge` once had that fault, in about 1 of 200 streamed replies
-to a POST. The fix is an `EnableFullDuplex` call in `cmd/edge/main.go`; with it
-all 3000 pass. If `edge streams whole responses` fails, the commit lacks the fix
-or the fault is back: repair `cmd/edge`, do not skip the step.
-
-A tag holds the commit, not the edits in your checkout, and `scripts/ob` tests the
-checkout. So the first line refuses any file that is not committed. Tag only if
-the block ends with `ready to tag`:
+Run the following from the directory where you want your checkout. Use the
+repository and tag you trust. `LUNAR_REPO` selects both the package owner
+and the trusted workflow, so keep it set through verification.
 
 ```sh
-test -z "$(git status --porcelain)" &&
-  git grep -n EnableFullDuplex HEAD -- cmd/edge/main.go &&
-  scripts/ob 'go vet ./... && go test -count=3000 -failfast -run "^TestSSEFlush$" ./cmd/edge' &&
-  echo "ready to tag"
+export LUNAR_REPO=YOUR_ORG/LunarLLMGateway
+export TAG=YOUR_TAG
+git clone --branch "$TAG" --recurse-submodules "https://github.com/$LUNAR_REPO.git" gateway
+cd gateway
+deploy/phala/prepare.sh "$TAG"
 ```
 
-```sh
-git tag v0.1.0
-git push origin v0.1.0
-gh run watch
-mkdir -p run/phala
-gh run download RUN_ID -n release -D run/phala/release   # RUN_ID: gh run list -w images
-```
-
-Then make the six `lunar-*` packages public (GitHub, Packages, Package settings).
-Users cannot audit images they cannot pull. While they are private, the three
-`DSTACK_DOCKER_*` lines of `deploy/phala/env.example` must be in the env file; a
-failed login stops the boot.
-
-Check the attestations as a user would, before you deploy:
-
-```sh
-git checkout v0.1.0
-deploy/phala/verify-images.sh v0.1.0 "$(find run/phala/release -name images.env)"
-```
-
-Write the compose files from the digests:
-
-```sh
-deploy/phala/render.sh       "$(find run/phala/release -name images.env)"   # run/phala/compose.yml
-deploy/phala/render.sh --cpu "$(find run/phala/release -name images.env)"   # run/phala/compose.cpu.yml
-```
-
-`render.sh` is deterministic and refuses an image without a digest. Never deploy
-the template itself.
+This downloads the tag's release artifact, checks the origin of all six
+images, regenerates both Compose files and compares them byte for byte.
+Stop if any step fails. Only deploy the files in `run/phala/`.
 
 ## 2. Vault
 
-`deploy/phala/vault.sh` deploys the vault on Sepolia and writes the env file. It
-runs on orbital-one, spends Sepolia ETH once, and never repeats a broadcast.
-
-Create the input file **on orbital-one**, so that the key is in no shell history:
+In the same checkout, create a private file. Use a fresh deployer with
+Sepolia funds and a separate RPC URL from the public relay. The script
+reads this as shell input. Never use a file provided by another operator.
 
 ```sh
-ssh orbital-one
-cd ~/LunarLLMGateway && umask 077 && mkdir -p run/phala/secrets
-$EDITOR run/phala/secrets/deployer.env
+umask 077
+mkdir -p run/phala/secrets
+"${EDITOR:-vi}" run/phala/secrets/deployer.env
 ```
 
 ```
@@ -199,40 +155,32 @@ OWNER=0x...
 TREASURY=0x...
 ```
 
-Back on the Mac. The script waits for 64 confirmations, about 13 minutes, and a
-cold build adds about 4, so run it where a dropped connection does no harm:
+**The next command spends Sepolia ETH.** It builds the signing tool,
+broadcasts once and waits for 64 confirmations.
 
 ```sh
-scripts/ob 'nohup bash deploy/phala/vault.sh > run/phala-vault.log 2>&1 < /dev/null &'
-OB_NOSYNC=1 scripts/ob 'tail -n 20 run/phala-vault.log'
+bash deploy/phala/vault.sh
 ```
 
-The last lines show the vault, the env file and the signer's address. **Send at
-least 0.6 Sepolia ETH to the signer.** That is its gas limit times its fee cap
-(12M x 50 gwei), and it refuses a challenge that it could not pay for. Then copy
-the results and remove the deployer key:
+Send at least **0.6 Sepolia ETH** to the signer address printed at the end.
+Keep the resulting `run/phala/secrets/phala.env` private. Back up the seeds
+offline. The vault's signing keys are permanent. Remove the deployer key
+from this host once finalization succeeds.
 
-```sh
-(umask 077; mkdir -p run/phala/secrets
-scp orbital-one:LunarLLMGateway/run/phala/lunar.json run/phala/
-scp orbital-one:LunarLLMGateway/run/phala/secrets/phala.env run/phala/secrets/)
-OB_NOSYNC=1 scripts/ob 'rm run/phala/secrets/deployer.env'
-```
+If a broadcast fails, check `run/phala/logs/deploy.log` and the receipts in
+`run/phala/broadcast/`. Confirm which transactions landed before retrying.
+Never erase a broadcast to force another deployment.
 
-Back up `run/phala/secrets/` offline. The vault's public signing keys cannot be
-changed, so a lost seed means a new vault.
-
-**One CVM per vault, ever at the same time.** Two servers with two databases
-would accept the same note twice, and two signers would fight over nonces. Do not
-deposit during a rehearsal either: its database is lost with the CVM. To test
-deposits, use a separate vault (move `run/phala` away on orbital-one and run
-`DEPLOYMENT_ID=lunar-phala-rehearsal bash deploy/phala/vault.sh`).
+**Run only one CVM per vault at a time.** Independent databases can accept
+the same note twice. Delete the rehearsal before starting the GPU machine.
+Never take deposits on a disposable rehearsal. To test payments separately,
+use another checkout and vault with its own `DEPLOYMENT_ID`.
 
 ## 3. Choose tls or onion
 
 `LUNAR_ENDPOINTS` in the compose decides which URLs the manifest names:
 
-- `tls` (default): the five passthrough URLs.
+- `tls` (default): the four passthrough URLs.
 - `onion`: the onion services. Clients need Tor, and Phala's gateway sees no
   client address.
 
@@ -287,24 +235,21 @@ manifest and all URLs change. That is harmless while nobody has deposited.
 
 ### Order the machine
 
-In September our account could not order an H200 through the API or the CLI, so
-use the dashboard: cloud.phala.com, GPU TEE, Start Building, Custom Configuration.
+Check the live price, billing minimum and availability in the Phala dashboard
+before ordering. Choose GPU TEE, H200, a stock template and SSH off.
+Attach your Compose file after the machine is ready.
 
 - 1x H200: 24 vCPU, 192 GB RAM, 141 GB VRAM, 1 TB disk.
 - On-demand is enough for a test. A commitment is paid upfront for the full term.
-- If the form offers an OS image, take 0.6.0 or newer. Our September rental ran
-  0.5.9, and on 2026-12-20 the newest production GPU image in `phala os-images`
-  was `dstack-nvidia-0.5.15`. On 0.5.x `attest` uses its fallback.
-- Switch auto-renew off if you take a commitment.
-
-Plan a day for provisioning. We waited up to 31 hours.
+- Prefer dstack OS 0.6 or newer when offered. Record the exact image hash.
+- Check the auto-renew setting and budget for provisioning time.
 
 ### Attach the stack
 
 ```sh
 phala cvms list
 export CVM=THE_UUID
-phala cvms get "$CVM" --json | jq .     # check the OS image version
+phala cvms get "$CVM" --json | jq '{domain:.gateway.base_domain, os:.os.os_image_hash, compose_hash}'
 phala deploy --cvm-id "$CVM" \
   -c run/phala/compose.yml -e run/phala/secrets/phala.env \
   --no-public-logs --no-public-sysinfo --listed --wait
@@ -335,11 +280,12 @@ the health checks say what the logs would. Container names are
 | `challenger` | `(healthy)`, up to 5 minutes | deployment verified, the vault's events scanned, no critical alarm |
 | `attest` | `(healthy)` | the guest agent gives a quote |
 | `vllm` | `(healthy)`, up to 30 minutes | the model is loaded |
-| `shim` | `Up` | it has no health check |
+| `keyd` | `(healthy)` | the upstream lists every enabled model (CPU rehearsal checks process liveness only) |
+| `serverd` | `(healthy)` | the vault root service reports `ok` |
 | the rest | `(healthy)` | the service answers |
 
-**`challenger` and `signer` must both say `(healthy)`, not `(health: starting)`,
-before you publish the manifest or anyone deposits.** Without them, a user can
+**Wait until both `challenger` and `signer` are healthy before publishing the
+manifest or accepting deposits.** Without them, a user can
 exit with an old, higher balance. If `phala ps` does not list containers, the
 same table is on the guest agent's page, `https://<app-id>-8090.<gateway>/`.
 
@@ -381,63 +327,9 @@ not recall what was copied.
 
 ### Debug a production failure
 
-Leave production as it is, with its logs off, and repeat the failure on a fresh
-CVM that no user knows:
-
-1. Make an RPC provider key for this run only.
-2. Put the production files aside, **on the Mac and on orbital-one**. Nothing below
-   may overwrite the seeds or the manifest:
-
-   ```sh
-   test ! -e run/phala.production && mv run/phala run/phala.production
-   OB_NOSYNC=1 scripts/ob 'test ! -e run/phala.production && mv run/phala run/phala.production'
-   ```
-
-3. Make a separate vault as in [Vault](#2-vault), with the throwaway key as
-   `ZKAPI_RPC_URL` in `deployer.env` and another `DEPLOYMENT_ID`. Never reuse
-   production's `phala.env`: two signers would fight over nonces, and two servers
-   would accept the same note. The new signer needs its 0.6 Sepolia ETH only if
-   the fault is in `signer` or `challenger`.
-
-   ```sh
-   scripts/ob 'DEPLOYMENT_ID=lunar-phala-debug nohup bash deploy/phala/vault.sh > run/phala-vault.log 2>&1 < /dev/null &'
-   ```
-
-4. Render the compose from the same tag and the same `images.env` as production,
-   with `--cpu` if the fault is not in `vllm`:
-
-   ```sh
-   deploy/phala/render.sh --cpu "$(find run/phala.production/release -name images.env)"
-   ```
-
-5. Deploy it as a new CVM and read its logs as above. Send only test prompts, and
-   give its URLs and its manifest to nobody:
-
-   ```sh
-   phala deploy -n lunar-debug \
-     -c run/phala/compose.cpu.yml -e run/phala/secrets/phala.env \
-     -t tdx.medium --disk-size 40G --image IMAGE_NAME \
-     --public-logs --no-public-sysinfo --no-listed --wait
-   ```
-
-6. [Delete that CVM](#10-teardown), **revoke the throwaway RPC key**, and put the
-   production files back:
-
-   ```sh
-   mv run/phala "run/phala.debug.$(date +%s)" && mv run/phala.production run/phala
-   OB_NOSYNC=1 scripts/ob 'mv run/phala "run/phala.debug.$(date +%s)" && mv run/phala.production run/phala'
-   ```
-
-Ship the repair to production as a normal [upgrade](#upgrade).
-
-A fault in `vllm` needs a GPU, so this means a second rental ($132). The one
-exception is a new rental whose manifest is not published and which has served
-nobody but you: deploy there with `--public-logs`, read, then deploy again with
-`--no-public-logs`. After that revoke the RPC key that was in `phala.env`,
-[set a new one](#change-the-encrypted-env), and publish both `app-compose.json`
-files. Once the manifest is out, the exception is over. If a fault shows only with
-production's own database, the states in `phala ps` and the serial console are all
-there is.
+Use serial output and health checks first. Reproduce failures on a separate
+CPU rehearsal with a separate vault and throwaway credentials. Never enable
+public logs on a machine that serves users.
 
 ### From outside
 
@@ -462,7 +354,7 @@ curl -fsS --cacert run/phala/ca.crt "$(url 18711)/" -H 'content-type: applicatio
 
 # The onion addresses (rpc, server, keyd) are names in the TLS certificate:
 openssl s_client -connect "$H:443" -servername "$H" </dev/null 2>/dev/null \
-  | openssl x509 -noout -ext subjectAltName | tr ',' '\n' | grep onion
+  | openssl x509 -noout -text | tr ',' '\n' | grep onion
 ```
 
 Until [Verify](#7-verify) passes, this CA is only what the network gave you.
@@ -510,15 +402,16 @@ It needs `images.env` from the release, git, and the `gh` CLI, logged in to any
 GitHub account:
 
 ```sh
-git clone https://github.com/dmarzzz/LunarLLMGateway && cd LunarLLMGateway
-git checkout v0.1.0
+# Set LUNAR_REPO and TAG to the reviewed release as in section 1.
+git clone --branch "$TAG" "https://github.com/$LUNAR_REPO.git" gateway
+cd gateway
 mkdir -p run/phala          # put images.env and app-compose.json here
-deploy/phala/verify-images.sh v0.1.0 run/phala/images.env
+deploy/phala/verify-images.sh "$TAG" run/phala/images.env
 deploy/phala/render.sh run/phala/images.env
 jq -r .docker_compose_file run/phala/app-compose.json | diff - run/phala/compose.yml
 ```
 
-`verify-images.sh` must end with `all 6 images were built from v0.1.0`. For each
+`verify-images.sh` must end with `all 6 images were built from <your tag>`. For each
 digest it checks that GitHub signed it for this repository, for `images.yml`, for
 the tag, and for the commit that you have checked out, on a runner of GitHub's.
 It exits with 1 at the first image that fails. The diff must be empty, apart from
@@ -572,9 +465,10 @@ HTTPS_PROXY=socks5://127.0.0.1:9050 NO_PROXY='' go run ./cmd/lunar-verify \
 
 ## 8. Use it
 
-Clients use our `zkapi-clientd` and an unmodified lunarproxy, as `scripts/e2e.sh`
-does (`scripts/e2e-tor.sh` in onion mode), with one difference: here the client
-must also stop trusting public CAs.
+Follow the [client guide](USING.md) for the Phala profile. Before funding
+or chatting, complete section 7 and the CA checks below. Make a deposit,
+a streamed chat with usage and a withdrawal yourself before handing out
+the manifest.
 
 ### Trust the CVM's CA and no other
 
@@ -617,9 +511,8 @@ Why it takes all three:
   from both programs, sets `SSL_CERT_DIR` itself, and starts nothing if it cannot.
 
 The script needs util-linux and a system that lets users make private mounts.
-Ubuntu 24.04 does not by default. Run the client in a container without public
-CAs there, or allow it with `sysctl kernel.apparmor_restrict_unprivileged_userns=0`,
-which loosens a protection of the whole machine.
+If your host refuses the mount, use a compatible Linux VM or an isolated
+client container without public CAs.
 
 **Check it before the first prompt.** A public https site must be refused. Use
 the same two kinds of program, here from the repository root:
@@ -677,7 +570,6 @@ neither healthy nor a finished one-shot, and nothing when all is well:
 phala ps "$CVM" --json | jq -rn '[inputs.containers[]?]
   | if length == 0 then "no containers listed: CVM down?" else .[]
     | select(.status | test("\\(healthy\\)|^Exited \\(0\\)") | not)
-    | select((.names[0] | test("shim")) and (.status | startswith("Up")) | not)
     | "\(.names[0]) \(.status)" end'
 ```
 
@@ -692,7 +584,12 @@ phala cvms get "$CVM"
 
 ### Upgrade
 
-Tag, download and render as in [Release](#1-release), then:
+Use [Release](#1-release) to prepare the new images. Keep the same secrets,
+volumes and client manifest. If upgrading from a build with public key
+management or a separate verifier port, this changes issuer identity and
+manifest bytes. Finish user withdrawals and settlement on the old deployment
+first. Use a fresh vault and CVM for the new release. Never override the
+issuer check. For later compatible upgrades, run the following commands.
 
 ```sh
 phala deploy --cvm-id "$CVM" -c run/phala/compose.yml -e run/phala/secrets/phala.env \
@@ -773,67 +670,13 @@ phala cvms list
 `phala cvms stop` is not a teardown: a CPU CVM's disk is still billed, and a GPU
 rental cannot be paused.
 
-## Costs
+## Operating limits
 
-From cloud.phala.com/about/pricing on 2026-12-17. Check again before you order.
-
-| H200 x1 | rate | charged upfront |
-|---|---|---|
-| on-demand | $5.50/h | 24 h minimum: $132, then per minute |
-| 30 days | $5.00/h | $3,600 |
-| 180 days | $4.40/h | $19,008 |
-
-| CPU CVM | vCPU / RAM | rate |
-|---|---|---|
-| `tdx.small` | 1 / 2 GB | $0.058/h |
-| `tdx.medium` | 2 / 4 GB | $0.116/h |
-| `tdx.large` | 4 / 8 GB | $0.232/h |
-| `tdx.xlarge` | 8 / 16 GB | $0.464/h |
-
-CPU CVM storage costs $0.000139 per GB and hour, about $0.10 per GB and month,
-with a 20 GB minimum, also while stopped. A two-hour rehearsal on `tdx.medium`
-with 40 GB costs about $0.25.
-
-There are no refunds. A commitment renews unless auto-renew is off. A machine
-that is still booting after 40 minutes (3 hours for a GPU) starts to be billed.
-
-## Gotchas
-
-From our September run:
-
-- **The default URL ends TLS in Phala's gateway.** Our verifier failed on exactly
-  that. Always use the `s` URLs.
-- **Billing goes on after the 24 h reservation.** The machine keeps running and
-  costs $5.50/h until it is deleted. Set yourself a reminder when you order.
-- **The disk fills up.** We filled 985 GB. Container logs are capped in the
-  compose, and dstack 0.4.2+ prunes old images after a successful start. Watch
-  the disk after model changes anyway: the `models` volume keeps old weights.
-- **`$` in a compose command is eaten.** Docker compose replaces `$VAR` with
-  nothing; our cleanup job once deleted nothing for that reason. Write `$$`.
-- Applying a changed compose restarts the containers and kills work in progress.
-- Quotas: we hit 16 vCPU (`ERR-04-003`), later 32 vCPU and 64 GB RAM. A rental
-  counted against the memory quota and blocked CPU CVMs. Rehearse **before** you
-  order the H200.
-- The API refused a compose with a 45 KB base64 block ("violates our terms of
-  use"). Put nothing of that kind in the compose; the manifests go in the env.
-- With CLI 1.1.21, `logs` and `upgrade` returned 404 on GPU rentals. If 1.3.1 does
-  the same, use the dashboard.
-- vLLM was about 1.1x slower inside the TEE.
-
-From testing the client:
-
-- **`SSL_CERT_FILE` and `SSL_CERT_DIR` together do not switch off public CAs in
-  `zkapi-walletd`.** Use [`clientd.sh`](#trust-the-cvms-ca-and-no-other).
-
-From reading the CLI and dstack:
-
-- **Never use `--init-script docker_cleanup` or `--ephemeral-data-disk`.** They
-  erase the volumes: the server's database and all keys.
-- Do not close port 8090 with `phala port-policy`. Phala reads the logs and the
-  attestation through it.
-- Do not use `--dev` in production. It opens SSH, and lunar-verify refuses a dev
-  image.
-- An env value reaches a container only if the compose names it as `${NAME}`.
+Check current prices and rental terms before reserving hardware. Set a
+teardown reminder. Keep the disk and named volumes through upgrades.
+Never enable `--ephemeral-data-disk`, `--init-script docker_cleanup` or
+`--dev`. Keep port 8090 available for Phala's attestation service. When
+editing an inline Compose script, escape a literal dollar sign as `$$`.
 
 ## Troubleshooting
 
@@ -862,28 +705,13 @@ URLs. For the text of a container's log, see
 
 ## What was tested
 
-On 2026-12-18, without Phala and without Docker:
+The RC3 CPU rehearsal on dstack 0.6.7 returned a verified CPU quote with
+the Compose and OS pins, and the TLS and Tor routes answered. That run
+predates this change to key management and the service layout. Repeat the
+rehearsal with the new release before attaching a GPU.
 
-- `deploy/docker/test.sh` passes on orbital-one, under dash and busybox. It covers
-  hostile env values, `db-init` with the real `zkapi` while its lock is held, a
-  change of the signer account with the real `zkapi-challenged` up to its first
-  RPC call, `verify-images.sh` against a fake `gh`, and the health checks of
-  `challenger` and `signer` against fake replies. It also runs `clientd.sh`: the
-  real `zkapi-walletd` accepts https://example.com with both variables set, and
-  refuses it under the script. `zkapi-clientd` itself has not run under it yet.
-- The service commands of the compose ran as sandboxed processes on orbital-one
-  (aarch64), against anvil with Sepolia's chain id and a fake dstack socket, in
-  both endpoint modes. All origins but the chain RPC answered over SNI
-  passthrough. serverd's path to keyd through `shim` and `edge` worked.
-  lunar-verify passed its binding checks and ended with exit 3, since the quote
-  was fake.
-- The `rpc` relay was tested separately against a public Sepolia RPC. In the
-  sandbox run nginx could not start, because it ran there as a fake root.
-- `vault.sh` ran against anvil, not against Sepolia.
-- hadolint, shellcheck, actionlint and `docker compose config` pass.
-
-Not tested: building or running the images, linux/amd64, the GitHub workflow and
-its attestations, a change of the signer account with a challenge pending,
-any `phala` command that needs an account, a real quote, the GPU, vLLM, Tor
-publication from the CVM, and a paid chat through this compose. The rehearsal is
-the first real test of most of these.
+`bash deploy/docker/test.sh` checks service commands with stubs, including
+the private management URL, public inference URL, fork release selection,
+image verification, rejection of altered Compose files and log settings.
+`bash scripts/check.sh` runs the Go tests. These checks do not establish
+a successful hardware boot, GPU attestation or a paid Sepolia conversation.

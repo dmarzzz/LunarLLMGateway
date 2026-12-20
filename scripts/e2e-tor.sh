@@ -3,20 +3,17 @@
 # published by scripts/onion-up.sh; then, under run/e2e-tor/: lunar-verify
 # against keyd's onion (and a negative control), stock lunarproxy with
 # --transport tor and our zkapi-clientd with relay tor:// and
-# run/deploy/lunar-onion.json, a deposit, one first chat (proof, lease and
-# inference over Tor) and three follow-ups with their latency, then serverd
-# killed and recovered by onion-up.sh, and the exact settlement of this run's
-# leases. A sampler records every connection of the client processes: they may
-# only use the SOCKS port and each other.
+# run/deploy/lunar-onion.json. Deposit, time a chat, two exact repeats and
+# a separate streamed conversation. Verify token charges, lease settlement
+# and prompt logging. A sampler checks observed sockets against SOCKS and IPC.
 # Prints a check | result | detail table; exits non-zero on any FAIL.
 # Ports: 18740 (lunarproxy), 18741 (clientd), 18742 (walletd). SOCKS: the box's
 # system Tor (127.0.0.1:9050), else ours (18756); E2E_TOR_SOCKS overrides it.
 # The onion stack is left running; the client processes are stopped.
-# --against-running: test the live systemd services (docs/OPERATING.md "Run as
-# services") on their published onions. Nothing is started here, and after the
-# kill the services have to bring serverd back by themselves. Run it while
-# nobody else pays: leases that others open meanwhile count as this run's.
-# Runs on orbital-one only: scripts/ob 'bash scripts/e2e-tor.sh [--against-running]'.
+# Run while nobody else pays, as concurrent leases count toward this test.
+# --against-running tests active systemd services without restarting them.
+# --crash-test kills serverd with a lease open on an isolated manual stack,
+# then checks recovery with onion-up.sh. The two flags are mutually exclusive.
 set -euo pipefail
 umask 077
 
@@ -43,26 +40,24 @@ ZK_PORT=18741
 WALLET_PORT=18742
 
 against_running=
-case "${1:-}" in
+crash_test=
+case "$*" in
   '') ;;
   --against-running) against_running=1 ;;
-  -h|--help) sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
-  *) echo "usage: e2e-tor.sh [--against-running]" >&2; exit 2 ;;
+  --crash-test) crash_test=1 ;;
+  -h|--help) sed -n '2,/^set -euo/{ /^#/s/^# \{0,1\}//p; }' "$0"; exit 0 ;;
+  *) echo "usage: e2e-tor.sh [--against-running | --crash-test]" >&2; exit 2 ;;
 esac
 if [ "$(uname -s)" != Linux ]; then
-  echo "e2e-tor.sh runs on orbital-one only (scripts/ob 'bash scripts/e2e-tor.sh')" >&2
+  echo "e2e-tor.sh requires Linux" >&2
   exit 1
 fi
-for t in go git curl jq cast python3 setsid ss timeout; do
+for t in go git curl jq cast python3 setsid ss timeout grep; do
   command -v "$t" >/dev/null 2>&1 || { echo "[e2e] missing on PATH: $t" >&2; exit 1; }
 done
 
-CLIENT=$ROOT/scripts/lib/e2e_client.py
-LIVE_DB=$RUN/zkapi/server.db
-RUN_DB=$E2E/leases.db # this run's leases only; deleted at the end
 T0=$SECONDS
 sampler_pid=
-watch_pid=
 
 stop_sampler() {
   [ -n "$sampler_pid" ] || return 0
@@ -75,11 +70,10 @@ finish() {
   local rc=$?
   trap - EXIT
   set +e
-  [ -d "$RESULTS" ] && touch "$RESULTS/keyd_watch.stop"
-  [ -z "$watch_pid" ] || wait "$watch_pid" 2>/dev/null
+  stop_watcher
   stop_sampler
   kill_own
-  rm -f "$E2E"/.hdr.* "$RUN_DB"
+  rm -f "$E2E"/.hdr.* "$E2E/canary-control"
   if [ "$rc" != 0 ] && ! e2e_failed; then
     fail aborted "e2e-tor.sh stopped early (exit $rc) at ${E2E_ERR:-an unknown command}"
   fi
@@ -94,19 +88,6 @@ E2E_ERR=
 trap 'E2E_ERR="line $LINENO: $BASH_COMMAND"' ERR
 set -E
 
-# stop RESULT-NAME DETAIL: record a failure that makes the rest meaningless.
-stop() {
-  fail "$1" "$2"
-  exit 1
-}
-
-# The host's own lunarproxy testbed (DESIGN.md: never touched).
-host_services() {
-  local u
-  for u in lunarproxy-direct lunarproxy-ollama; do
-    printf '%s=%s ' "$u" "$(systemctl --user show -p MainPID --value "$u.service" 2>/dev/null || echo none)"
-  done
-}
 HOST_BEFORE=$(host_services)
 
 # (1) The onion stack, as onion-up.sh or the services left it.
@@ -131,7 +112,7 @@ for f in deployment_id chain_id contract_address deploy_block; do
     || stop onion-stack "lunar-onion.json is for another deployment ($f): run scripts/onion-up.sh"
 done
 H_KEYD=$(onion_host keyd)
-[ "$(serverd_base)" = "https://$H_KEYD" ] || stop onion-stack "serverd's base is not keyd's onion: run scripts/onion-up.sh"
+[ "$(serverd_base)" = "https://$H_KEYD/v1" ] || stop onion-stack "serverd's base is not keyd's onion: run scripts/onion-up.sh"
 
 # A clean user side: a wallet profile pins the manifest's bytes.
 mkdir -p "$E2E"
@@ -273,8 +254,7 @@ NO_WALLETD=$E2E/bin/no-walletd-during-setup
   # shellcheck source=/dev/null
   . "$CLIENT_ENV"
   set +a
-  export HOME=$LP_HOME
-  exec timeout 60 "$RUN/bin/zkapi-clientd" --config-dir "$ZK_PROFILE" config --setup --network mainnet \
+  exec env HOME="$LP_HOME" timeout 60 "$RUN/bin/zkapi-clientd" --config-dir "$ZK_PROFILE" config --setup --network mainnet \
     --relay-url "tor://$SOCKS" --listen "127.0.0.1:$ZK_PORT" --zkapi-binary "$NO_WALLETD" \
     --proof-setup-dir "$ZKAPI_PROOF_SETUP_DIR" --web-search=false
 ) > "$E2E/setup.log" 2>&1 < /dev/null || true
@@ -285,9 +265,6 @@ fi
 jq --arg u "http://127.0.0.1:$WALLET_PORT" --arg b "$RUN/bin/zkapi-walletd" \
   '.zkapi.client_url = $u | .zkapi.binary = $b' "$ZK_PROFILE/config.json" > "$ZK_PROFILE/config.json.tmp"
 mv "$ZK_PROFILE/config.json.tmp" "$ZK_PROFILE/config.json"
-lp() {
-  env HOME="$LP_HOME" XDG_RUNTIME_DIR="$LP_HOME/run" LUNARPROXY_CONFIG="$LP_CONFIG" "$LP_BIN" "$@"
-}
 lp config --transport tor --tor-addr "$SOCKS" --zkapi-mode mainnet --zkapi-bin "$RUN/bin/zkapi-clientd" \
   --zkapi-config-dir "$ZK_PROFILE" --zkapi-port "$ZK_PORT" --listen "$LP_LISTEN" \
   --env-file "$CLIENT_ENV" > "$E2E/lpconfig.log" 2>&1 || { cat "$E2E/lpconfig.log" >&2; stop profile "lunarproxy config failed"; }
@@ -299,20 +276,12 @@ on_tor() {
 on_tor || stop profile "the saved profile or lunarproxy config is not on tor://$SOCKS"
 pass profile "zkapi relay tor://$SOCKS, lunarproxy transport tor, manifest lunar-onion.json"
 
-lp_bg() {
-  (
-    export HOME=$LP_HOME XDG_RUNTIME_DIR=$LP_HOME/run LUNARPROXY_CONFIG=$LP_CONFIG
-    exec setsid "$LP_BIN" "$@"
-  ) >> "$TRANSCRIPT" 2>&1 < /dev/null &
-}
-
 # (7) Deposit, as a user does it. A circuit can fail: deposit and start are
 # each retried (at most 3 attempts, only when the process exited by itself).
 # The funds are sent once. The wallet reads the chain with dozens of calls in
 # sequence, each on its own circuit (3-5 s, a lost one 20 s and a retry), so
 # the deposit takes 10 minutes and more.
 DEPOSIT_TIMEOUT=1800
-banner_address() { sed -n 's/^  address: \(0x[0-9a-fA-F]\{40\}\)$/\1/p' "$TRANSCRIPT" | tail -1; }
 FUND_ADDR=
 deposit_t=$SECONDS
 deposited=
@@ -373,82 +342,21 @@ wait_for 60 read_b0 || stop funding "the wallet reports no private balance"
 [ "$B0" -gt 0 ] || stop funding "the private balance is 0 after the deposit"
 pass funding "1 ETH deposited over Tor in ${DEPOSIT_S}s, serving after ${START_S}s; B0 = $B0 gwei"
 
-# (9) Requests. serverd's database keeps earlier runs' leases; the rows
-# present now are not ours.
-# run_leases OUT: copy this run's leases into a new database OUT and print
-# "total finalized". Read-only on the live database.
-run_leases() {
-  python3 - "$LIVE_DB" "$RESULTS/leases-before.json" "$1" <<'PY'
-import json, os, sqlite3, sys
-live, before, out = sys.argv[1:]
-src = sqlite3.connect(f"file:{live}?mode=ro", uri=True)
-with open(before) as f:
-    old = set(json.load(f))
-cols = ["client_request_id", "key_hash", "status", "issued_at", "usage_usd", "charge_applied", "api_request_json"]
-rows = [r for r in src.execute(f"SELECT {', '.join(cols)} FROM openrouter_leases") if r[0] not in old]
-if os.path.exists(out):
-    os.remove(out)
-dst = sqlite3.connect(out)
-dst.execute(f"CREATE TABLE openrouter_leases ({', '.join(cols)})")
-dst.executemany(f"INSERT INTO openrouter_leases VALUES ({', '.join('?' * len(cols))})", rows)
-dst.commit()
-print(len(rows), sum(r[2] == "finalized" and r[5] is not None for r in rows))
-PY
-}
-python3 - "$LIVE_DB" > "$RESULTS/leases-before.json" <<'PY'
-import json, sqlite3, sys
-db = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
-print(json.dumps([r[0] for r in db.execute("SELECT client_request_id FROM openrouter_leases")]))
-PY
-E2E_CANARY="e2e-$(python3 -c 'import uuid; print(uuid.uuid4())')"
-export E2E_CANARY
-# keyd's view of the lease keys (operator side; settlement deletes a key).
-python3 "$CLIENT" keyd-watch --keyd "http://127.0.0.1:$KEYD_PORT" --keyd-env "$RUN/secrets/keyd.env" \
-  --server-db "$LIVE_DB" --out "$RESULTS/keyd_watch.json" --stop-file "$RESULTS/keyd_watch.stop" --timeout 3600 &
-watch_pid=$!
-
-# mono_ms: milliseconds since boot (monotonic, 10 ms resolution).
-mono_ms() {
-  local up
-  read -r up _ < /proc/uptime
-  echo $((10#${up/./} * 10))
-}
-# timed NAME JQ-DETAIL SUBCOMMAND ARGS...: one request; its wall time (to the
-# end of the answer) goes to MS. A failed request is a FAIL, never retried.
-timed() {
-  local name=$1 detail=$2 out t rc=0
-  shift 2
-  t=$(mono_ms)
-  out=$(python3 "$CLIENT" "$@" --url "http://$LP_LISTEN" --model "$MODEL" 2>"$RESULTS/$name.err") || rc=$?
-  MS=$(($(mono_ms) - t))
-  echo "$out" > "$RESULTS/$name.json"
-  if [ "$rc" = 0 ]; then
-    pass "$name" "$MS ms, $(jq -r "$detail" <<<"$out")"
-  else
-    fail "$name" "$MS ms, $(cat "$RESULTS/$name.err") $(jq -c 'del(.ok)' <<<"$out" 2>/dev/null)"
-  fi
-}
-CHAT_DETAIL='"HTTP \(.status), model \(.model), \(.content_chars) chars"'
-timed first-chat "$CHAT_DETAIL" chat
-FIRST_MS=$MS
-# The client reuses a key only when the conversation continues the previous
-# one. The chats repeat the first one's messages, so they can; the stream is a
-# new conversation and gets a fresh proof, lease and Tor identity.
-timed follow-up-1 "$CHAT_DETAIL" chat
-FOLLOW=("$MS")
-timed follow-up-2 "$CHAT_DETAIL" chat
-FOLLOW+=("$MS")
-timed follow-up-3 '"stream (new conversation), HTTP \(.status), \(.chunks) chunks, [DONE]"' stream
-FOLLOW+=("$MS")
+# (9) Separate repeated requests from the stream with a new conversation.
+start_watcher
+check_client first-chat chat
+check_client repeat-1 chat
+check_client repeat-2 chat
+check_client new-stream stream
 stop_sampler
-jq -n --argjson first "$FIRST_MS" --argjson follow "[$(IFS=,; echo "${FOLLOW[*]}")]" --arg socks "$SOCKS" \
-  --argjson deposit "$DEPOSIT_S" --argjson start "$START_S" \
-  '{socks: $socks, first_request_ms: $first, follow_up_ms: $follow,
-    follow_up_kinds: ["chat, same conversation", "chat, same conversation", "stream, new conversation"],
-    follow_up_median_ms: ($follow | sort | .[length / 2 | floor]), deposit_s: $deposit, start_s: $start}' \
-  > "$RESULTS/latency.json"
-if e2e_failed; then stop latency "a request failed; its time is not a latency"; fi
-pass latency "first $FIRST_MS ms, follow-up median $(jq .follow_up_median_ms "$RESULTS/latency.json") ms (deposit ${DEPOSIT_S}s, start ${START_S}s)"
+stop_watcher
+if e2e_failed; then stop latency "a check failed before latency reporting"; fi
+jq -s --arg socks "$SOCKS" --argjson deposit "$DEPOSIT_S" --argjson start "$START_S" \
+  '{socks: $socks, deposit_s: $deposit, start_s: $start, first_request_ms: .[0].elapsed_ms,
+    repeated_request_ms: [.[1,2].elapsed_ms], new_stream_ms: .[3].elapsed_ms,
+    new_stream_first_content_ms: .[3].first_content_ms}' \
+  "$RESULTS"/{first-chat,repeat-1,repeat-2,new-stream}.json > "$RESULTS/latency.json"
+pass latency "$(jq -r '"first \(.first_request_ms) ms, repeats \(.repeated_request_ms) ms, new stream \(.new_stream_first_content_ms) ms to content and \(.new_stream_ms) ms total"' "$RESULTS/latency.json")"
 
 # (10) Where the client processes connected. Allowed are SOCKS and each other.
 # Everything else fails: an operator port, the host's other services, a
@@ -474,67 +382,30 @@ sed 's/^/[e2e]   /' "$RESULTS/peers.txt"
 e2e_log "note: sampling supplements the configuration checks; a connection shorter than 0.2 s can be missed."
 e2e_log "note: client and host share this machine, so this shows neither anonymity nor network separation."
 
-# (11) Payment: this run's leases only.
-sleep 2 # the last request's usage reaches keyd's poller
-touch "$RESULTS/keyd_watch.stop"
-wait "$watch_pid" || true
-watch_pid=
-run_leases "$RUN_DB" >/dev/null
-if out=$(python3 "$CLIENT" keyd-usage --snapshot "$RESULTS/keyd_watch.json" --server-db "$RUN_DB" \
-  --out "$RESULTS/keyd_usage.json" 2>"$RESULTS/keyd-usage.err"); then
-  pass keyd-usage "$(jq -r '"\(.leases) lease key(s) of this run, usage $\(.usage_usd)"' <<<"$out")"
-else
-  stop keyd-usage "$(cat "$RESULTS/keyd-usage.err")"
-fi
-# serverd dies with this run's leases open, and only onion-up.sh is run again
-# (by the onion service when testing the live services): it must come back, and
-# the exact settlement below must still hold.
-serverd_back() { # a new serverd answers on the onion base, and the units stayed up
-  local pid
-  pid=$(our_pid serverd) && [ "$pid" != "$serverd_pid" ] \
-    && [ "$(serverd_base)" = "https://$H_KEYD" ] \
-    && curl -fsS -m 5 -o /dev/null "http://127.0.0.1:$SERVERD_PORT/health" 2>/dev/null \
-    && unit_active "${UNITS[0]}" && unit_active "${UNITS[1]}"
-}
-read -r open_leases _ < <(foreign_leases "$LOOPBACK_KEYD_BASE")
-if [ "$open_leases" = 0 ]; then
-  fail restart "no onion lease is open, so a restart would show nothing"
-else
-  serverd_pid=$(our_pid serverd)
+# (11) Only a dedicated crash drill may interrupt serverd.
+if [ -n "$crash_test" ]; then
+  e2e_failed && stop restart "earlier checks failed"
+  open_leases=$(python3 - "$LIVE_DB" "$LEASE_START" <<'PY'
+import sqlite3, sys
+db = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
+print(db.execute("SELECT count(*) FROM openrouter_leases WHERE rowid > ? AND status = 'active' "
+                 "AND key_hash IS NOT NULL AND charge_basis IS NULL", (int(sys.argv[2]),)).fetchone()[0])
+PY
+)
+  [ "$open_leases" -gt 0 ] || stop restart "no new active lease to recover"
+  for u in "${UNITS[@]}"; do
+    ! unit_active "$u" || stop restart "refusing to interrupt $u"
+  done
+  serverd_pid=$(our_pid serverd) || stop restart "serverd PID changed"
   kill -KILL "$serverd_pid"
-  e2e_log "killed serverd ($serverd_pid) with $open_leases onion lease(s) open"
-  if [ -n "$against_running" ]; then
-    t=$SECONDS
-    if wait_for 420 serverd_back && wait_onions 300 "$SOCKS"; then
-      pass restart "serverd killed with $open_leases lease(s) open; the services brought it back on the onion base in $((SECONDS - t))s"
-    else
-      stop restart "the services did not recover (journalctl --user -u ${UNITS[1]})"
-    fi
-  elif bash "$ROOT/scripts/onion-up.sh" > "$RESULTS/restart.log" 2>&1; then
-    pass restart "serverd killed with $open_leases lease(s) open; onion-up.sh brought it back on the onion base"
-  else
+  if ! bash "$ROOT/scripts/onion-up.sh" > "$RESULTS/restart.log" 2>&1; then
     tail -n 20 "$RESULTS/restart.log" >&2
-    stop restart "onion-up.sh did not recover (run/e2e-tor/results/restart.log)"
+    stop restart "onion-up.sh did not recover"
   fi
+  [ "$(serverd_base)" = "https://$H_KEYD/v1" ] || stop restart "wrong inference URL"
+  pass restart "restarted serverd with $open_leases active lease(s)"
 fi
-e2e_log "waiting for settlement (up to 600s)"
-settled() {
-  local total final
-  read -r total final < <(run_leases "$RUN_DB")
-  [ "${total:-0}" -gt 0 ] && [ "$total" = "$final" ]
-}
-out=
-if wait_for 600 settled && out=$(python3 "$ROOT/tests/e2e/assert_settlement.py" \
-  --server-db "$RUN_DB" --profile "$ZK_PROFILE" --wallet "http://127.0.0.1:$WALLET_PORT" \
-  --keyd-usage "$RESULTS/keyd_usage.json" --b0 "$B0" --charge-cap "$REQUEST_CHARGE_CAP" \
-  2>"$RESULTS/settlement.err"); then
-  echo "$out" > "$RESULTS/settlement.json"
-  pass settlement "$(jq -r '"\(.lease_count) lease(s) finalized, charge \(.charge_total_gwei) gwei = rounded keyd usage, <= cap"' <<<"$out")"
-  pass balance-delta "$(jq -r '"B0 \(.b0_gwei) - B1 \(.b1_gwei) = \(.balance_delta_gwei) gwei = settled charge"' <<<"$out")"
-else
-  fail settlement "$(cat "$RESULTS/settlement.err" 2>/dev/null || echo "this run's leases are not finalized after 600s") ${out:0:600}"
-  fail balance-delta "not verified (settlement failed)"
-fi
+check_settlement
 
 # (12) The host's lunarproxy services kept their processes.
 kill_own
@@ -543,8 +414,4 @@ if [ "$(host_services)" = "$HOST_BEFORE" ]; then
 else
   fail host-untouched "before: $HOST_BEFORE; after: $(host_services)"
 fi
-
-echo
-echo "first request: $FIRST_MS ms"
-echo "follow-up requests: ${FOLLOW[0]}, ${FOLLOW[1]}, ${FOLLOW[2]} ms (median $(jq .follow_up_median_ms "$RESULTS/latency.json") ms)"
-echo "(the third follow-up is a stream in a new conversation: its own proof, lease and Tor identity)"
+check_canary
