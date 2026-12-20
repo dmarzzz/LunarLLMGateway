@@ -9,7 +9,7 @@ the actual chain. Check it before funding.
 | Prototype over Tor | 31337 (Anvil) | `qwen2.5:7b` | The operator can read prompts. Mock verification checks identity only. |
 | Phala over direct TLS | 11155111 (Sepolia) | `gpt-oss-120b` | Phala's gateway sees your IP. The GPU needs separate verification. |
 
-Use a fresh Linux account or VM with Bash, git, Go 1.25+, rustup, a C compiler,
+Use a fresh Linux account or VM with Bash, git, Go 1.26+, rustup, a C compiler,
 pkg-config, OpenSSL development headers, curl, jq and Python 3. Leave local ports
 8790–8792 free. Use a separate wallet and directory for each deployment.
 Stop on any error.

@@ -25,7 +25,8 @@ type Evidence struct {
 	Backend     string          `json:"backend"`
 	MockWarning string          `json:"mock_warning,omitempty"`
 	Binding     Binding         `json:"binding"`
-	ReportData  string          `json:"report_data"` // hex of the 32-byte sha256(JCS(binding))
+	LunarPubkey string          `json:"lunar_pubkey,omitempty"` // hex of keyd's ephemeral X25519 public key
+	ReportData  string          `json:"report_data"`            // hex of the 32-byte sha256(JCS(binding))
 	Mock        *MockEvidence   `json:"mock,omitempty"`
 	Dstack      *DstackEvidence `json:"dstack,omitempty"`
 }

@@ -466,6 +466,33 @@ or chatting, complete section 7 and the CA checks below. Make a deposit,
 a streamed chat with usage and a withdrawal yourself before handing out
 the manifest.
 
+### Encrypted chat in RC5
+
+Run the pinned verification command above with `--print-lunar-key`. Only use
+stdout after a zero exit. The extra query `lunar_key=1` binds the SHA-256
+of keyd's raw 32-byte public key into the fresh CPU quote. The flag prints
+the verified hex key and sends diagnostics to stderr. Distribute this pin
+independently of the relay. Every keyd restart requires a new verification
+and a new pin. Old links must fail closed.
+
+For non-streaming text, send one user message containing `lunar-v1:` followed
+by standard padded base64 of a fresh NaCl box public key (32 bytes), nonce
+(24 bytes) and authenticated box. Use a new client key pair for each request.
+Encrypt UTF-8 JSON with `model`, `messages` and `expires` (Unix seconds, up to
+four minutes ahead). Pad with spaces to a multiple of 1024 bytes. The outer
+model must match. The gateway accepts up to nine alternating text turns and
+caps output at 2048 tokens or the model limit. It meters the decrypted request.
+The assistant content has the same prefix and encoding, with just a fresh
+nonce and box. Open it with the pinned gateway key and the request's secret
+key. It contains `text`, `input`, `output`, `truncated` or a length error.
+Discard the client key. Reject invalid responses without retrying in plaintext.
+
+The ordinary OpenAI route still accepts plain requests. Encrypted clients
+must never send those. Timing, approximate sizes and payment activity remain
+visible. Trust in the client code and pin delivery, the deployment history,
+the GPU and the model still matters. A compromised page can read input before
+encryption. The CPU verifier does not establish those properties.
+
 ### Trust the CVM's CA and no other
 
 lunar-verify shows that the key behind `ca.crt` is in the CVM. That protects

@@ -76,6 +76,10 @@ func setup(args []string, stdout io.Writer) (*config, error) {
 	if (*tlsCert == "") == (*onion == "") {
 		return nil, errors.New("exactly one of --tls-cert and --onion-pubkey is required")
 	}
+	keyURL, enabled := os.LookupEnv("LUNAR_KEY_URL")
+	if enabled && keyURL != "http://keyd:18722/v1/lunar-key" {
+		return nil, errors.New("LUNAR_KEY_URL must be http://keyd:18722/v1/lunar-key or unset")
+	}
 
 	var tmpl attest.Binding
 	var err error
@@ -119,7 +123,7 @@ func setup(args []string, stdout io.Writer) (*config, error) {
 	} else {
 		fmt.Fprintln(stdout, "onion_pubkey_sha256:", tmpl.OnionPubkeySHA256)
 	}
-	return &config{listen: *listen, handler: attest.NewHandler(tmpl, be)}, nil
+	return &config{listen: *listen, handler: attest.NewHandlerWithLunarKey(tmpl, be, keyURL)}, nil
 }
 
 // run sets up and serves until ctx is done.

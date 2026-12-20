@@ -7,7 +7,7 @@ use Bash, `/proc` and user-owned processes. The model server runs separately.
 
 | Tool | What to install |
 |---|---|
-| Go | 1.25 or newer, with a C compiler for race tests |
+| Go | 1.26 or newer, with a C compiler for race tests |
 | Rust | rustup and Cargo. The [fork](../third_party/zkapi) pins its toolchain |
 | Node.js | 24 or newer with npm, for deployment and the challenge signer |
 | Foundry | `forge`, `anvil` and `cast` from v1.5.1 |

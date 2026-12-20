@@ -366,6 +366,8 @@ services:
   attest:
     <<: *service
     image: ghcr.io/__OWNER__/lunar-attest@sha256:__ATTEST_DIGEST__
+    environment:
+      LUNAR_KEY_URL: http://keyd:18722/v1/lunar-key
     entrypoint: ["/bin/sh", "-ec"]
     command:
       - |

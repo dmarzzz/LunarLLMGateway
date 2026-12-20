@@ -75,6 +75,7 @@ type Result struct {
 	Status      string
 	Verified    bool
 	Mock        bool
+	LunarPubkey string // only populated for VERIFIED dstack evidence with a bound receiver key
 	Checks      []Check
 	Notes       []string // facts worth showing that no check gates on
 	ManualSteps []string
@@ -122,6 +123,12 @@ func Verify(ctx context.Context, ev *Evidence, opts VerifyOptions) (Result, erro
 	res.add("manifest", opts.ManifestSHA256 != "" && eq(ev.Binding.ManifestSHA256, opts.ManifestSHA256),
 		"evidence manifest_sha256 %s, local manifest %s", short(ev.Binding.ManifestSHA256), short(opts.ManifestSHA256))
 
+	if ev.LunarPubkey != "" || ev.Binding.LunarPubkeySHA256 != "" {
+		digest, err := lunarPubkeySHA256(ev.LunarPubkey)
+		res.add("lunar-key", err == nil && eq(digest, ev.Binding.LunarPubkeySHA256),
+			"SHA-256 of the raw X25519 public key must match lunar_pubkey_sha256")
+	}
+
 	if opts.OnionPubkeySHA256 != "" {
 		hostOK, host := true, "not a .onion address"
 		if opts.OnionHostPubkeySHA256 != "" {
@@ -164,6 +171,9 @@ func Verify(ctx context.Context, ev *Evidence, opts VerifyOptions) (Result, erro
 		}
 		res.ManualSteps = append(res.ManualSteps,
 			"The evidence did not come from a .onion address, so any host could have relayed it: rerun against the gateway's own .onion address.")
+	}
+	if res.Verified && res.Status == StatusVerified {
+		res.LunarPubkey = ev.LunarPubkey
 	}
 	return res, nil
 }

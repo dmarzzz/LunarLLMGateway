@@ -1,8 +1,8 @@
 // Package attest produces and verifies the gateway's attestation evidence.
 //
-// The evidence binds three values into the TEE quote's report_data:
+// The evidence binds the following values into the TEE quote's report_data:
 //
-//	report_data = sha256(JCS{manifest_sha256, tls_spki_sha256 | onion_pubkey_sha256, nonce})
+//	report_data = sha256(JCS{manifest_sha256, tls_spki_sha256 | onion_pubkey_sha256, nonce, [lunar_pubkey_sha256]})
 //
 // where JCS is the RFC 8785 canonical JSON of an object whose members are all
 // strings. A verifier that recomputes report_data from its own copy of the
@@ -37,6 +37,7 @@ type Binding struct {
 	ManifestSHA256    string `json:"manifest_sha256"`
 	TLSSPKISHA256     string `json:"tls_spki_sha256,omitempty"`
 	OnionPubkeySHA256 string `json:"onion_pubkey_sha256,omitempty"`
+	LunarPubkeySHA256 string `json:"lunar_pubkey_sha256,omitempty"`
 	Nonce             string `json:"nonce"`
 }
 
@@ -46,6 +47,11 @@ type Binding struct {
 func (b Binding) Validate() error {
 	if err := checkDigest("manifest_sha256", b.ManifestSHA256); err != nil {
 		return err
+	}
+	if b.LunarPubkeySHA256 != "" {
+		if err := checkDigest("lunar_pubkey_sha256", b.LunarPubkeySHA256); err != nil {
+			return err
+		}
 	}
 	switch {
 	case b.TLSSPKISHA256 != "" && b.OnionPubkeySHA256 != "":
@@ -82,7 +88,20 @@ func (b Binding) CanonicalJSON() []byte {
 	if b.OnionPubkeySHA256 != "" {
 		m["onion_pubkey_sha256"] = b.OnionPubkeySHA256
 	}
+	if b.LunarPubkeySHA256 != "" {
+		m["lunar_pubkey_sha256"] = b.LunarPubkeySHA256
+	}
 	return canonicalStringObject(m)
+}
+
+// lunarPubkeySHA256 hashes the raw 32-byte X25519 receiver key, not its hex text.
+func lunarPubkeySHA256(pub string) (string, error) {
+	if len(pub) != 64 || !isLowerHex(pub) || pub == strings.Repeat("0", 64) {
+		return "", errors.New("lunar_pubkey: want a nonzero 32-byte key in lowercase hex")
+	}
+	raw, _ := hex.DecodeString(pub)
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:]), nil
 }
 
 // ReportData is sha256 of the binding's canonical JSON.

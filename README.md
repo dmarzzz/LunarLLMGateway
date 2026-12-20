@@ -22,7 +22,7 @@ withdrawals. Never send real ETH. A local operator can read prompts.
 
 ### Try the model gateway with Go alone
 
-For a local smoke test you only need Go 1.25+ and a running OpenAI-compatible
+For a local smoke test you only need Go 1.26+ and a running OpenAI-compatible
 model. From this checkout, run the metering service on loopback.
 
 ```sh
