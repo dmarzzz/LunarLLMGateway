@@ -33,6 +33,10 @@ NOTE_TTL_SECONDS=2592000
 MAX_PAUSE_DURATION_SECONDS=604800
 SETTLEMENT_WINDOW_SECONDS=14705 # deploy/phala/compose.yml x-lease: 300 + 5 + 14400
 FRESH_SLOT_GAS=110000           # EIP-8037 on Sepolia
+# forge estimates gas in its own EVM, which does not know Sepolia's price of
+# new state: on 2026-12-20 the node wanted 26.0M gas for a deployment that
+# forge put at 3.6M, and all three ran out of gas. Percent of forge's estimate.
+GAS_ESTIMATE_MULTIPLIER=${GAS_ESTIMATE_MULTIPLIER:-1000}
 # Chainlink ETH/USD on Sepolia.
 PRICE_FEED=0x694AA1769357215DE4FAC081bf1f309aDC325306
 
@@ -102,7 +106,8 @@ if [ ! -s "$OUT/deployment.json" ] && [ ! -s "$PENDING" ]; then
     # Deploy.s.sol may write under the fork's .demo only.
     mkdir -p "$Z/.demo"
     forge build
-    forge script script/Deploy.s.sol --rpc-url "$ZKAPI_RPC_URL" --broadcast
+    forge script script/Deploy.s.sol --rpc-url "$ZKAPI_RPC_URL" --broadcast \
+      --gas-estimate-multiplier "$GAS_ESTIMATE_MULTIPLIER"
   ) > "$OUT/logs/deploy.log" 2>&1 || { tail -n 40 "$OUT/logs/deploy.log" >&2; die "Deploy.s.sol failed; see run/phala/logs/deploy.log"; }
   mv "$Z/.demo/lunar-phala.json.pending" "$PENDING"
 fi
