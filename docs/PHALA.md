@@ -11,9 +11,9 @@ version adds a local vLLM server. Both machines incur charges.
 4. [Check the services](#6-check), [verify the deployment](#7-verify)
    and [test a paid chat](#8-use-it) before inviting users.
 
-This checkout needs a new tagged build. RC3 and earlier images predate
-the split between private key management and public inference. A successful
-CPU check says nothing about GPU confidentiality or completion quality.
+Use [RC4](https://github.com/dmarzzz/LunarLLMGateway/releases/tag/v0.1.0-rc4)
+or a newer reviewed build. RC3 predates the split between private key
+management and public inference.
 
 ## What runs where
 
@@ -173,8 +173,10 @@ Never erase a broadcast to force another deployment.
 
 **Run only one CVM per vault at a time.** Independent databases can accept
 the same note twice. Delete the rehearsal before starting the GPU machine.
-Never take deposits on a disposable rehearsal. To test payments separately,
-use another checkout and vault with its own `DEPLOYMENT_ID`.
+Never take deposits on a disposable rehearsal. Use a fresh checkout and a
+unique `DEPLOYMENT_ID` for each vault on RC4. If `vault.sh --help` lists
+`LUNAR_PHALA_OUT`, you can use separate directories in one checkout. Give
+each its own `secrets/deployer.env` and use the printed path to `phala.env`.
 
 ## 3. Choose tls or onion
 
@@ -209,23 +211,18 @@ phala instance-types cpu
 phala deploy -n lunar-rehearsal \
   -c run/phala/compose.cpu.yml -e run/phala/secrets/phala.env \
   -t tdx.medium --disk-size 40G --image IMAGE_NAME \
-  --public-logs --no-public-sysinfo --listed --wait
+  --no-dev-os --no-public-logs --no-public-sysinfo --listed --wait
 ```
 
-- **`--public-logs` is for CVMs that never serve a user.** With it, `phala logs` can read
-  the containers, and so can anyone who knows the app id. Without it the CLI
-  refuses (`ERR-17-006`, "Container logs are disabled") and the guest agent does
-  not serve logs at all, to you either. Our services log no secrets on purpose,
-  but an RPC error can show the RPC URL: put a provider key in `phala.env` that
-  you can revoke. After the rehearsal revoke it, and put a new one in `phala.env`
-  before you go to production.
+- Leave logs private. Only [debug](#container-logs-never-in-production) on a
+  disposable vault with separate credentials. An RPC error can reveal the URL.
 - Leave the TCB info public: users and the Trust Center need it.
 - `--listed` puts the app on the Trust Center.
 - The CLI encrypts the env file on your machine for the CVM's key.
 - Keep Phala's default pre-launch script. It sets `DSTACK_APP_ID` and
   `DSTACK_GATEWAY_DOMAIN`, without which `init` refuses to start.
 
-Continue with [Check](#6-check), including its part on logs, and
+Continue with [Check](#6-check) and
 [Verify](#7-verify). Do not go on before every container is healthy or explained:
 in production you cannot read why one is not. Then
 [delete the CVM](#10-teardown). The production CVM has another app id, so the
@@ -252,11 +249,12 @@ export CVM=THE_UUID
 phala cvms get "$CVM" --json | jq '{domain:.gateway.base_domain, os:.os.os_image_hash, compose_hash}'
 phala deploy --cvm-id "$CVM" \
   -c run/phala/compose.yml -e run/phala/secrets/phala.env \
-  --no-public-logs --no-public-sysinfo --listed --wait
+  --no-dev-os --no-public-logs --no-public-sysinfo --listed --wait
 ```
 
-`--no-public-logs` must be there, since the CLI's default is public. The logs
-hold no prompts, but they show when requests come in, and on a public port.
+Without `--no-dev-os`, an update can keep SSH access and rewrite your local
+Compose file. Keep logs private and [verify the measured Compose file](#7-verify)
+before accepting traffic. A new deployment cannot undo earlier key exposure.
 
 The first boot pulls the vLLM image and 65 GB of weights. Until that is done,
 everything but chat works.
@@ -375,14 +373,13 @@ OS image.
 curl -fsS --cacert run/phala/ca.crt "$(url 18714)/attestation?nonce=$(openssl rand -hex 32)" \
   | jq -j .dstack.app_compose > run/phala/app-compose.json
 shasum -a 256 run/phala/app-compose.json        # the compose hash
-jq -r .docker_compose_file run/phala/app-compose.json | diff - run/phala/compose.yml
+jq -ej .docker_compose_file run/phala/app-compose.json | cmp - run/phala/compose.yml
 ```
 
-The diff must be empty, apart from blank lines at the end. For a rehearsal,
-compare with `compose.cpu.yml`. Read the other fields too. `pre_launch_script`
-runs inside the CVM and is measured like the compose, `allowed_envs` must hold
-only names from `deploy/phala/env.example`, and `public_logs` must be `false` in
-production.
+Require a byte-for-byte match. For a CPU rehearsal, compare with
+`compose.cpu.yml`. Review `pre_launch_script` too. It runs inside the CVM.
+Check that `allowed_envs` contains only names from `deploy/phala/env.example`
+and `public_logs` is `false`.
 
 Attach `app-compose.json`, `images.env` and the OS image hash to the GitHub
 release. Publish the hash from step 4, not one copied from the running CVM. Keep
@@ -408,15 +405,14 @@ cd gateway
 mkdir -p run/phala          # put images.env and app-compose.json here
 deploy/phala/verify-images.sh "$TAG" run/phala/images.env
 deploy/phala/render.sh run/phala/images.env
-jq -r .docker_compose_file run/phala/app-compose.json | diff - run/phala/compose.yml
+jq -ej .docker_compose_file run/phala/app-compose.json | cmp - run/phala/compose.yml
 ```
 
 `verify-images.sh` must end with `all 6 images were built from <your tag>`. For each
 digest it checks that GitHub signed it for this repository, for `images.yml`, for
 the tag, and for the commit that you have checked out, on a runner of GitHub's.
-It exits with 1 at the first image that fails. The diff must be empty, apart from
-blank lines at the end: it ties these digests to the compose that lunar-verify
-pins. **Without both, the operator's word is all that says what the images do.**
+Require a byte-for-byte match with the Compose file that lunar-verify pins.
+**Without both, the operator's word is all that says what the images do.**
 
 ### lunar-verify (operator and every user)
 
@@ -593,9 +589,9 @@ issuer check. For later compatible upgrades, run the following commands.
 
 ```sh
 phala deploy --cvm-id "$CVM" -c run/phala/compose.yml -e run/phala/secrets/phala.env \
-  --no-public-logs --no-public-sysinfo --listed --prepare-only
+  --no-dev-os --no-public-logs --no-public-sysinfo --listed --prepare-only
 phala deploy --cvm-id "$CVM" -c run/phala/compose.yml -e run/phala/secrets/phala.env \
-  --no-public-logs --no-public-sysinfo --listed --wait
+  --no-dev-os --no-public-logs --no-public-sysinfo --listed --wait
 ```
 
 `--prepare-only` changes nothing and prints the new compose hash. The update

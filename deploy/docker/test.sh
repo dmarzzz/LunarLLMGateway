@@ -441,29 +441,27 @@ else
   echo "skip db-init with the real zkapi (needs run/bin/zkapi, run/deploy/trusted.json and flock)"
 fi
 
-# Public logs show the time and size of every chat. In the runbook, a command may
-# turn them on only for a new CPU CVM, and must not leave the CLI's default (on).
-check_logs() { # check_logs RUNBOOK
+# Phala keeps an earlier SSH service on updates and enables public logs by default.
+check_deploy() {
   awk '
     /^ *```/ { code = !code; next }
     !code { next }
     { line = line $0; if (sub(/\\$/, " ", line)) next }
     line ~ /^ *phala (deploy|cvms create) / {
       n++
-      off = line ~ / --no-public-logs( |$)/; on = line ~ / --public-logs( |$)/
-      new_cpu = line ~ /compose\.cpu\.yml/ && line !~ / --cvm-id/
-      if (on == off || (on && !new_cpu)) { print "public logs: " line; bad = 1 }
+      if (line !~ / --no-dev-os( |$)/ || line !~ / --no-public-logs( |$)/ ||
+          line ~ / --(dev|dev-os|public-logs)( |$)/) { print line; bad = 1 }
     }
     { line = "" }
-    END { if (n < 4) { print "only " n + 0 " deploy commands found"; bad = 1 } exit bad }
+    END { exit (n < 4 || bad) }
   ' "$1"
 }
-check_logs "$ROOT/docs/PHALA.md" >&2 || die "docs/PHALA.md would publish the logs of a production CVM"
-for change in 's/ --no-public-logs / --public-logs /' 's/ --no-public-logs / /'; do
-  sed "$change" "$ROOT/docs/PHALA.md" > "$T/runbook.md"
-  ! check_logs "$T/runbook.md" >/dev/null || die "the runbook check misses: $change"
+check_deploy "$ROOT/docs/PHALA.md" >&2 || die "check Phala SSH and log flags"
+for flag in dev-os public-logs; do
+  sed "s/ --no-$flag / --$flag /" "$ROOT/docs/PHALA.md" > "$T/runbook.md"
+  ! check_deploy "$T/runbook.md" >/dev/null || die "missed --$flag"
 done
-ok "the runbook keeps production logs off"
+ok "Phala commands disable SSH and public logs"
 
 # The health checks that stand in for logs, against fake status servers.
 NODE=$(command -v node || true)
