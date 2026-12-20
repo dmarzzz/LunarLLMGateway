@@ -11,13 +11,13 @@
 #         run/phala/secrets/phala.env (0600), the CVM's encrypted environment
 # Spends Sepolia ETH once. Safe to run again: a broadcast deployment is never
 # repeated, only finalized, and existing secrets are kept.
-# Runs on orbital-one only: scripts/ob 'bash deploy/phala/vault.sh'.
+# Run from your Linux checkout.
 set -euo pipefail
 umask 077
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 Z=$ROOT/third_party/zkapi
-BIN=${ZKAPI_BIN_DIR:-$ROOT/run/bin}
+BIN=${ZKAPI_BIN_DIR:-$Z/target/release}
 OUT=$ROOT/run/phala
 SECRETS=$OUT/secrets
 PENDING=$OUT/deployment.json.pending
@@ -48,11 +48,11 @@ case "${1:-}" in
   -h|--help) sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
   *) echo "usage: vault.sh" >&2; exit 2 ;;
 esac
-[ "$(uname -s)" = Linux ] || die "runs on orbital-one only (scripts/ob 'bash deploy/phala/vault.sh')"
+[ "$(uname -s)" = Linux ] || die "requires Linux"
 for t in forge cast node openssl jq go base64; do
   command -v "$t" >/dev/null 2>&1 || die "missing on PATH: $t"
 done
-[ -x "$BIN/zkapi" ] || die "missing $BIN/zkapi (run scripts/ob 'bash scripts/build-zkapi.sh')"
+[ -f "$Z/Cargo.toml" ] || die "run git submodule update --init third_party/zkapi"
 mkdir -p "$SECRETS" "$OUT/logs"
 chmod 700 "$SECRETS"
 [ -s "$SECRETS/deployer.env" ] || die "missing run/phala/secrets/deployer.env (see --help)"
@@ -68,6 +68,13 @@ done
 # For cast. forge script and expected-codehashes.mjs take it only as a flag.
 export ETH_RPC_URL=$ZKAPI_RPC_URL
 [ "$(cast chain-id)" = "$CHAIN_ID" ] || die "ZKAPI_RPC_URL is not Sepolia ($CHAIN_ID)"
+
+# The CPU and GPU services come from the verified images. Only the local
+# signing-keys command needs a native build on the operator machine.
+if [ -z "${ZKAPI_BIN_DIR:-}" ]; then
+  (cd "$Z" && cargo build --locked --release --features zkapi-proof/dev-setup -p zkapi-cli --bin zkapi)
+fi
+[ -x "$BIN/zkapi" ] || die "missing $BIN/zkapi"
 
 # Secrets, made once.
 if [ ! -s "$SECRETS/seeds.env" ]; then

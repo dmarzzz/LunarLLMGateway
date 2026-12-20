@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# chain-up.sh [--fresh]: the local prototype chain on orbital-one.
+# chain-up.sh [--fresh]: the local prototype chain on Linux.
 #   - local CA and TLS leaf (scripts/local-ca.sh, run/ca/)
 #   - anvil on 127.0.0.1:$ANVIL_PORT, chain $CHAIN_ID (deploy/local/chain.env),
 #     state in run/chain/anvil-state.json, PID in run/anvil.pid
@@ -12,9 +12,9 @@
 #     run/deploy/trusted.json for serverd, the indexer and the challenger.
 # Idempotent: without --fresh an existing valid deployment is reused (anvil is
 # restarted from its state file when it is down) and nothing is rewritten.
-# CHAIN_UP_KEEP=1 (scripts/supervise.sh) fails rather than replace a deployment
-# that does not answer.
-# Runs on orbital-one only: scripts/ob 'bash scripts/chain-up.sh [--fresh]'.
+# Only --fresh may erase chain state, vault keys and the settlement database.
+# A failed probe or incomplete state stops a normal start.
+# Run bash scripts/chain-up.sh to start or recover the local deployment.
 set -euo pipefail
 umask 077
 
@@ -40,7 +40,7 @@ for arg in "$@"; do
 done
 
 if [ "$(uname -s)" != Linux ]; then
-  echo "chain-up.sh runs on orbital-one only (use scripts/ob 'bash scripts/chain-up.sh')" >&2
+  echo "chain-up.sh requires Linux" >&2
   exit 1
 fi
 
@@ -56,14 +56,12 @@ for t in anvil forge cast node openssl go; do
   command -v "$t" >/dev/null 2>&1 || die "missing on PATH: $t"
 done
 for b in zkapi zkapi-clientd; do
-  [ -x "$BIN/$b" ] || die "missing $BIN/$b (run scripts/ob 'bash scripts/build-zkapi.sh')"
+  [ -x "$BIN/$b" ] || die "missing $BIN/$b (run bash scripts/build-zkapi.sh)"
 done
-"$BIN/zkapi-clientd" --help 2>&1 | grep -q -- --deployment-manifest \
-  || die "$BIN/zkapi-clientd predates --deployment-manifest (run scripts/ob 'bash scripts/build-zkapi.sh')"
+"$BIN/zkapi-clientd" --help 2>&1 | grep -- --deployment-manifest >/dev/null \
+  || die "$BIN/zkapi-clientd predates --deployment-manifest (run bash scripts/build-zkapi.sh)"
 mkdir -p "$RUN/chain" "$SECRETS" "$DEPLOY" "$RUN/logs" "$FOUNDRY" "$RUN/tmp"
 chmod 700 "$SECRETS"
-
-bash "$ROOT/scripts/local-ca.sh"
 
 # json FILE EXPR: evaluate EXPR on the parsed JSON file bound to `j`.
 json() { node -e 'const j = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); const v = (0, eval)("(j) => " + process.argv[2])(j); if (v === undefined || v === null) process.exit(1); console.log(v);' "$1" "$2"; }
@@ -113,32 +111,33 @@ summary() {
   log "trusted:  $DEPLOY/trusted.json"
 }
 
-# Reuse.
-if [ "$fresh" = 0 ]; then
-  if anvil_alive && deployment_valid; then
-    log "reusing the running chain and deployment"
-    summary
-    exit 0
+# Only an explicit reset may destroy the vault or its settlement records.
+ZK=$RUN/zkapi
+if [ "$fresh" = 1 ]; then
+  if systemctl --user is-active --quiet lunargw-stack.service lunargw-onion.service 2>/dev/null; then
+    die "stop the gateway services before --fresh"
   fi
-  if ! anvil_alive && [ -s "$STATE" ] && [ -s "$DEPLOY/lunar.json" ]; then
-    bash "$ROOT/scripts/chain-down.sh" >/dev/null
+  bash "$ROOT/scripts/stack-down.sh"
+  bash "$ROOT/scripts/chain-down.sh"
+  rm -f "$STATE" "$SECRETS/zkapi.env" "$SECRETS/operator.env" "$DEMO_OUT" "$DEMO_OUT.pending"
+  rm -f "$ZK"/{deployment.sha,challenger.sender,server.db,server.db-*,indexer.cursor*,challenges.json*}
+  rm -rf "${DEPLOY:?}"/* "$FOUNDRY/broadcast" "$FOUNDRY/mock" "$FOUNDRY/cache"
+elif [ -e "$PIDFILE" ] || [ -e "$STATE" ] || [ -e "$SECRETS/zkapi.env" ] || [ -e "$SECRETS/operator.env" ] \
+  || compgen -G "$DEPLOY/*" >/dev/null || compgen -G "$ZK/*" >/dev/null; then
+  for f in "$DEPLOY/lunar.json" "$DEPLOY/trusted.json" "$SECRETS/zkapi.env" "$SECRETS/operator.env"; do
+    [ -s "$f" ] || die "existing deployment is missing $f; restore it or explicitly reset with --fresh"
+  done
+  if ! anvil_alive; then
+    [ -s "$STATE" ] || die "cannot restart without $STATE; restore it or explicitly reset with --fresh"
     start_anvil
-    if deployment_valid; then
-      log "reusing the deployment (anvil restarted from $STATE)"
-      summary
-      exit 0
-    fi
   fi
-  if [ -n "${CHAIN_UP_KEEP:-}" ] && [ -s "$DEPLOY/lunar.json" ]; then
-    die "the deployment in run/deploy does not answer; not replacing it (CHAIN_UP_KEEP)"
-  fi
-  log "no valid deployment; deploying a new one"
+  deployment_valid || die "cannot verify the existing vault; check anvil and the manifest before retrying"
+  bash "$ROOT/scripts/local-ca.sh"
+  summary
+  exit 0
 fi
 
-# Fresh chain: run/ca is kept, everything else of the chain goes.
-bash "$ROOT/scripts/chain-down.sh"
-rm -f "$STATE" "$SECRETS/zkapi.env" "$SECRETS/operator.env" "$DEMO_OUT" "$DEMO_OUT.pending"
-rm -rf "${DEPLOY:?}"/* "$FOUNDRY/broadcast" "$FOUNDRY/mock" "$FOUNDRY/cache"
+bash "$ROOT/scripts/local-ca.sh"
 start_anvil
 
 # Secrets. The seeds are never on argv; zkapi reads them from its environment.
@@ -164,6 +163,7 @@ cast rpc anvil_setBalance "$OPERATOR" 0x56bc75e2d63100000 --rpc-url "$RPC" >/dev
 chmod 600 "$SECRETS"/*
 
 # Vault signing keys (public halves only).
+# shellcheck source=/dev/null
 (set -a; . "$SECRETS/zkapi.env"; set +a; "$BIN/zkapi" signing-keys) > "$DEPLOY/signing-keys.json"
 STATE_SIGNING_KEY_X=$(json "$DEPLOY/signing-keys.json" 'j.state_signing_key.x')
 STATE_SIGNING_KEY_Y=$(json "$DEPLOY/signing-keys.json" 'j.state_signing_key.y')
@@ -217,18 +217,19 @@ cp "$DEMO_OUT" "$DEPLOY/deployment.json"
 
 # Profiles: trusted (operator services) and clientd (our custom manifest).
 sed -e "s|__RPC_TLS_PORT__|$RPC_TLS_PORT|g" -e "s|__KEYD_TLS_PORT__|$KEYD_TLS_PORT|g" \
-  -e "s|__VERIFIER_TLS_PORT__|$VERIFIER_TLS_PORT|g" -e "s|__PRICE_FEED__|$PRICE_FEED|g" \
+  -e "s|__SERVERD_TLS_PORT__|$SERVERD_TLS_PORT|g" -e "s|__PRICE_FEED__|$PRICE_FEED|g" \
   -e "s|__SETTLEMENT_WINDOW_SECONDS__|$SETTLEMENT_WINDOW_SECONDS|g" \
   "$ROOT/deploy/local/lunar.base.json" > "$DEPLOY/lunar.base.rendered.json"
 if grep -q '__[A-Z_]*__' "$DEPLOY/lunar.base.rendered.json"; then
   die "unrendered placeholder in $DEPLOY/lunar.base.rendered.json"
 fi
+# Direct keys never call a verifier. The manifest still requires an HTTPS URL.
 profile_args=(
   --finalized "$DEPLOY/deployment.json" --deployment-id "$DEPLOYMENT_ID"
   --rpc-url "https://127.0.0.1:$RPC_TLS_PORT"
   --protocol-server-url "https://127.0.0.1:$SERVERD_TLS_PORT"
   --indexer-url "https://127.0.0.1:$INDEXER_TLS_PORT"
-  --verifier-url "https://127.0.0.1:$VERIFIER_TLS_PORT"
+  --verifier-url "https://127.0.0.1:$SERVERD_TLS_PORT"
   --inference-base "https://127.0.0.1:$KEYD_TLS_PORT/v1"
   --price-feed "$PRICE_FEED" --settlement-window-seconds "$SETTLEMENT_WINDOW_SECONDS"
 )

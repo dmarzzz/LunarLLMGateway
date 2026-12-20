@@ -3,14 +3,13 @@
 # lunargw-stack.service and lunargw-onion.service (deploy/local/systemd).
 #   stack: build-zkapi.sh, chain-up.sh and stack-up.sh, then watches anvil and
 #          the operator stack
-#   onion: onion-up.sh, then watches our Tor, the onion edge, attest and shim,
+#   onion: onion-up.sh, then watches our Tor, the onion edge, attest,
 #          and serverd on the onion base
 # It starts from a clean state, so every process is in its unit's cgroup. When
 # a process is gone it runs the same scripts again, which restart only what is
 # missing; when that fails it exits and systemd starts the unit again. On TERM
 # it stops its processes in order. Onion keys stay in run/onion/hs-*, so the
-# addresses survive restarts. An existing deployment is never replaced
-# (CHAIN_UP_KEEP): if the chain cannot be brought back, the unit fails instead.
+# addresses survive restarts. chain-up.sh fails if the vault cannot be restored.
 # Not for use by hand: systemctl --user restart lunargw-stack.service.
 set -euo pipefail
 # Job control: each script run below is its own process group, so that a stop
@@ -26,7 +25,6 @@ case "$role" in
   stack | onion) ;;
   *) echo "usage: supervise.sh stack|onion" >&2; exit 2 ;;
 esac
-export CHAIN_UP_KEEP=1
 # Only notify() speaks to systemd: Tor would report READY for the unit.
 notify_socket=${NOTIFY_SOCKET:-}
 unset NOTIFY_SOCKET
@@ -83,12 +81,14 @@ missing() {
   for c in "${ONION_COMPONENTS[@]}"; do
     our_pid "$c" >/dev/null || echo "$c"
   done
-  [ "$(serverd_base || true)" = "https://$(onion_host keyd || true)" ] || echo "serverd (onion base)"
+  [ "$(serverd_base || true)" = "https://$(onion_host keyd || true)/v1" ] || echo "serverd (onion base)"
 }
 
 up() {
   if [ "$role" = stack ]; then
-    run bash "$ROOT/scripts/chain-up.sh" && run loopback_stack_up
+    # Repairing a sibling must not switch a healthy onion serverd to loopback.
+    run bash "$ROOT/scripts/chain-up.sh" &&
+      run env LUNAR_INFERENCE_BASE="$(serverd_base || true)" bash "$ROOT/scripts/stack-up.sh"
   else
     run bash "$ROOT/scripts/onion-up.sh"
   fi
@@ -101,8 +101,8 @@ down() {
     bash "$ROOT/scripts/chain-down.sh" 9>&-
   else
     # The stack unit starts serverd again, on its loopback base.
-    if [[ "$(serverd_base || true)" == *.onion ]]; then stop_component serverd; fi
-    for c in onion-edge onion-attest onion-tor onion-shim; do
+    if [[ "$(serverd_base || true)" == *.onion/v1 ]]; then stop_component serverd; fi
+    for c in onion-edge onion-attest onion-tor; do
       stop_component "$c"
     done
   fi
