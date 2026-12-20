@@ -18,7 +18,9 @@ umask 077
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 Z=$ROOT/third_party/zkapi
 BIN=${ZKAPI_BIN_DIR:-$ROOT/run/bin}
-OUT=$ROOT/run/phala
+# LUNAR_PHALA_OUT: another output directory, for a second vault (a rehearsal)
+# beside the one in run/phala. It needs its own secrets/deployer.env.
+OUT=${LUNAR_PHALA_OUT:-$ROOT/run/phala}
 SECRETS=$OUT/secrets
 PENDING=$OUT/deployment.json.pending
 
