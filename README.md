@@ -28,8 +28,7 @@ users can reach your model.
 > Deposit, paid chat, settlement and withdrawal have run on this machine.
 > There is no mainnet deployment. The zkAPI proving setup is a development one,
 > and whoever made it may be able to forge proofs. This machine's app id ran a
-> dev shell before the current release, so treat it as a test rig. rc5 is ahead
-> of this branch; its docs are at the tag.
+> dev shell before the current release, so treat it as a test rig.
 
 ## What it hides, and what still leaks
 
@@ -57,7 +56,7 @@ The full list is in [docs/TRUST.md](docs/TRUST.md).
 | `cmd/keyd` | issues short-lived capped keys, meters each request, proxies to the model; stores only key hashes | ours |
 | `cmd/attest` | serves `/attestation`: a TDX quote bound to the caller's nonce, with the dstack event log | ours |
 | `cmd/lunar-verify` | checks that attestation against a published release, on the user's machine | ours |
-| `third_party/zkapi` | zkAPI server, indexer, challenger, signer, vault contract, and the client (`zkapi-clientd`, `zkapi-walletd`) | **fork**: [dmarzzz/zkapi@lunar](https://github.com/dmarzzz/zkapi/tree/lunar) of [ethereum/zkapi](https://github.com/ethereum/zkapi). The changes let the client follow a self-hosted manifest and take session keys from `keyd`. |
+| `third_party/zkapi` | zkAPI server, indexer, challenger, signer, vault contract, and the client (`zkapi-clientd`, `zkapi-walletd`) | **fork**: [dmarzzz/zkapi](https://github.com/dmarzzz/zkapi/tree/lunar) of [ethereum/zkapi](https://github.com/ethereum/zkapi), pinned at [`ed14d8a`](https://github.com/dmarzzz/zkapi/commit/ed14d8a454655bc8fabc1651a5aff72d3eb5bc8d), one commit ahead of its `lunar` branch ([zkapi#1](https://github.com/dmarzzz/zkapi/pull/1)). The changes let the client follow a self-hosted manifest and take session keys from `keyd`. |
 | `deploy/phala` | the compose for Phala Cloud (dstack, Sepolia, vLLM) | ours; vLLM and nginx are upstream images pinned by digest |
 | `deploy/local`, `scripts/` | run the stack on a Linux box with Ollama, Anvil and Tor | ours |
 | Lunar Proxy | the user's local API | **upstream** [vbuterin/lunarproxy](https://github.com/vbuterin/lunarproxy), unmodified and not in this repo |
