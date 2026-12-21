@@ -21,6 +21,8 @@ const (
 // chatFields are the request fields keyd reads or forwards. Everything else is
 // dropped: an upstream may give a field keyd does not know a meaning that
 // costs more than was reserved (best_of, models, plugins, chat_template...).
+// "user" is left out on purpose: it is an identifier the client chooses, and
+// it would reach the model server and its logs.
 var chatFields = fieldSet(
 	// Read, checked or rewritten by parseChatRequest.
 	"model", "stream", "stream_options", "max_tokens", "max_completion_tokens", "n",
@@ -29,7 +31,7 @@ var chatFields = fieldSet(
 	"response_format", "reasoning", "reasoning_effort",
 	"temperature", "top_p", "top_k", "min_p", "seed", "stop",
 	"frequency_penalty", "presence_penalty", "repetition_penalty",
-	"logit_bias", "logprobs", "top_logprobs", "user",
+	"logit_bias", "logprobs", "top_logprobs",
 )
 
 // streamOptionFields are the stream_options fields keyd controls.
