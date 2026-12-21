@@ -37,8 +37,8 @@ users can reach your model.
 |---|---|---|
 | **Prompts** | TLS ends inside the VM. The gateway writes no prompt text, and container logs are closed. | Time and size of every request. On this test rig the operator could have kept the VM's TLS key under the earlier dev shell; only a new app id rules that out. |
 | **Payer** | The proof names no deposit. | The cost of each request and which requests share a 5-minute key. Deposits and withdrawals are public on chain, so with few depositors the amounts and timing can point to one. Today there are few. |
-| **Network** | Over an onion route, no client IP arrives. | The H200's paid route is TLS through Phala's gateway, which sees the client's IP. The onion route is built and tested on a local box, not on the H200. |
-| **Wording** | Lunar Proxy's optional rewriter runs on the user's device. | The gateway does not change prompts. What a prompt says can still identify who wrote it. |
+| **Network** | Lunar Proxy reaches the gateway over Tor, so Phala's gateway sees a Tor exit, not the client's IP (tested on the H200 on 2026-12-21; some Tor requests timed out, and the deposit was made without Tor). | Without Tor, Phala's gateway sees the client's IP. The H200's own onion services are not in its manifest yet. |
+| **Wording** | Lunar Proxy's optional rewriter runs locally and blurs writing style by translating the prompt through another language and back. | It does not remove names or details. The gateway does not change prompts. What a prompt says can still identify who wrote it. |
 
 `lunar-verify` checks the Intel TDX quote, the OS image, the compose hash, and
 that the TLS key (and in rc5 the chat encryption key) is the one bound in the
