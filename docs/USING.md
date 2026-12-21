@@ -161,6 +161,14 @@ test ETH only**. The Tor deposit took 16 minutes in our RC4 test. Wait for
 `== zkAPI deposit complete` and update your backup. If interrupted, rerun
 the deposit command with the same wallet.
 
+**A deposit expires:** it can pay for requests for 30 days, rounded up to the
+next midnight UTC. After that anyone can make the vault send the whole deposit,
+including what you did not spend, to the operator's treasury, so
+[withdraw](#5-withdraw) before then (`claimExpired` and `deposit` in
+`third_party/zkapi/protocol/contracts/src/ZkApiVault.sol:452-465,258-261`; the
+30 days are `NOTE_TTL_SECONDS` in `deploy/local/chain.env:40` and
+`deploy/phala/vault.sh:33`).
+
 ```sh
 LUNARPROXY_CONFIG=~/lunar/proxy.json ~/lunar/bin/lunarproxy start
 ```

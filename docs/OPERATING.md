@@ -110,6 +110,124 @@ bash scripts/chain-down.sh
 This keeps the chain, ledger and onion keys. Back up `run/` as a unit while
 stopped. Protect backups as carefully as the original keys.
 
+## Getting paid, and what to keep safe
+
+The vault contract and `keyd` are the same on this prototype and on Phala, so
+the rules below hold for both. Here the money is Anvil test ETH. Paths that
+start with `third_party/zkapi` are in the zkAPI fork at its pinned commit
+`ed14d8a`, and `ZkApiVault.sol` is
+`third_party/zkapi/protocol/contracts/src/ZkApiVault.sol`.
+
+### When money reaches you
+
+Settling a key moves no money. `serverd` signs the user's new balance, off the
+chain, and the deposit stays in the vault. Three vault calls pay the treasury
+address, and each is a transaction that someone has to send:
+
+| call | who sends it | what the treasury gets |
+|---|---|---|
+| `mutualClose` (`ZkApiVault.sol:276-296`) | the user, when they withdraw with `serverd`'s clearance | the deposit minus the user's final balance, in the same transaction |
+| `finalizeEscapeWithdrawal` (`ZkApiVault.sol:413-435`) | anyone, once an escape's challenge period is over (86,400 seconds here, 43,200 on Phala: `deploy/local/chain.env:39`, `deploy/phala/vault.sh:32`) | the deposit minus the escape's final balance |
+| `claimExpired` (`ZkApiVault.sol:452-465`) | anyone, once the note is past its expiry | the whole deposit, including what the user did not spend |
+
+Revenue therefore arrives when users leave or when their notes expire, not when
+they chat. No call pays out what open notes have spent so far. If the transfer
+to the treasury fails, the vault keeps the amount as arrears, and
+`withdrawTreasuryArrears` sends it later (`ZkApiVault.sol:531-538,756-763`). The
+owner changes the treasury address with `setTreasury` and, after a delay,
+`acceptTreasury` (`ZkApiVault.sol:504-520`).
+
+### Nothing sweeps expired notes
+
+A note expires 30 days after its deposit, rounded up to the next midnight UTC
+(`ZkApiVault.sol:54,258-261`; `NOTE_TTL_SECONDS` in `deploy/local/chain.env:40`
+and `deploy/phala/vault.sh:33`). From then on it can no longer pay for a key
+(`third_party/zkapi/protocol/rust/crates/zkapi-proof/src/groth16.rs:589-592`),
+and `claimExpired` can send its whole deposit to the treasury.
+
+No program in this stack calls `claimExpired`. The stack's signer refuses to
+sign it: it signs three vault calls only, `challengeEscapeWithdrawal`,
+`raiseEscapeConcession` and `retireClosedLeaf`
+(`third_party/zkapi/docker/aws/signer/signer.mjs:10-22`). A sweep is a
+transaction you send yourself from another funded key, with the note's number,
+commitment, amount and expiry from its deposit event, which the indexer serves
+(`third_party/zkapi/crates/zkapi-indexerd/src/http.rs:269-271`). The vault
+refuses it while paused and for a grace period after an unpause
+(`ZkApiVault.sol:455,884-890`). We have not run a sweep on either deployment.
+
+Until someone sweeps it, the vault still accepts a withdrawal from an expired
+note: neither `mutualClose`, nor the start of an escape, nor the withdrawal
+proof checks the expiry (`ZkApiVault.sol:276-296,301-348`, `groth16.rs:806`). We
+have not tested such a withdrawal. A sweep takes what the user had not spent as
+well. [USING.md](USING.md#4-fund-and-chat) tells users the rule.
+
+### The key store
+
+`keyd` keeps every live key in one JSON file, `keys.json` in its state directory
+(`run/keyd` here, the `keyd` volume on Phala). A record holds the key's hash,
+name, limit, expiry and usage so far, never the key itself
+(`internal/keyd/store.go:15,24-45`).
+
+- **How it is written.** `keyd` rewrites the whole file for each new key, each
+  charged request, each disable and each delete: a temporary file, fsync,
+  rename, then fsync of the directory (`internal/keyd/store.go:105-156,195-240`,
+  `internal/keyd/meter.go:149-162`). A new key is on disk before `keyd` hands it
+  out (`internal/keyd/store.go:165-182`). The reservation of a request that is
+  still running is kept in memory only (`internal/keyd/store.go:36,59-60`).
+- **One writer.** `keyd` holds the keys in memory behind one lock and writes the
+  file as a whole (`internal/keyd/store.go:47-57,113-119`). Nothing locks the
+  file itself. Two `keyd` processes on one state directory would each write
+  their own picture over the other's and each enforce spending caps on their
+  own. Run exactly one per state directory ([DESIGN.md](../DESIGN.md)).
+- **What losing it costs users.** The file matters for keys that are not settled
+  yet; a settled key is deleted from it (`internal/keyd/store.go:217-240`). If
+  it is lost, or replaced by an older copy that lacks those keys, `keyd` answers
+  404 for them and `serverd` cannot read their usage
+  (`third_party/zkapi/crates/zkapi-serverd/src/openrouter.rs:170-175,221-226`).
+  After the settlement deadline of 14,400 seconds (`deploy/local/stack.env:23`)
+  `serverd` charges each such key its whole authorized budget, about $1 at tier
+  1, whatever the user spent
+  (`third_party/zkapi/crates/zkapi-serverd/src/processor_v2.rs:2992,3053-3074`).
+  Until then that wallet waits for the settlement before it gets another key
+  (`third_party/zkapi/zkapi-clientd/internal/zkapi/client.go:762-796`). An older
+  copy that still holds a key reports its older, lower usage, and then you lose
+  the difference.
+- **Back it up only while stopped.** A copy of `keys.json` is always a complete
+  snapshot, because of the rename. It is only right together with `serverd`'s
+  database from the same moment. A copy taken while the stack runs can pair a
+  key file and a ledger from different moments, which gives the losses above
+  when it is restored. [Stop](#stop) first, then copy `run/` as a unit. On Phala
+  the file is on the VM's encrypted disk and is gone when the VM is deleted
+  (`deploy/phala/compose.yml:471-475`).
+
+### Change a price
+
+`keyd` reads its configuration once, when it starts
+(`cmd/keyd/main.go:44-56`, `internal/keyd/server.go:52-54`). To change a price
+here, edit `prices` in [`deploy/local/keyd.json`](../deploy/local/keyd.json) and
+run the start script again, or restart the units. The script restarts `keyd`
+because the content of its config file changed
+(`scripts/stack-up.sh:173-191,215-230`). On Phala the prices are part of the
+measured compose (`deploy/phala/compose.yml:70-81`), so a price change is a new
+release ([PHALA.md](PHALA.md#upgrade)).
+
+- The new price applies to requests that start after the restart. Keys issued
+  before it keep their limit and their usage so far, which `keyd` loads from
+  `keys.json` (`internal/keyd/store.go:59-96`).
+- Nothing tells the client the price. `keyd` publishes models and tiers
+  (`internal/keyd/policy.go:62-88`). Users read prices in
+  [USING.md](USING.md#what-you-can-be-charged), which you change by hand.
+- A restart gives requests in flight 10 seconds. `keyd` stops accepting, waits
+  that long, then closes the remaining connections and exits
+  (`cmd/keyd/main.go:66-86`), and the stop script sends KILL after the same 10
+  seconds (`deploy/local/stack.lib.sh:112-119`). A stream that is still running
+  then is cut. Its reservation exists in memory only, so it is charged the full
+  reservation if its handler settles before the process ends
+  (`internal/keyd/proxy.go:220-225`) and nothing if it does not. The code does
+  not decide which.
+- A restart also makes a new key for rc5's encrypted chat and invalidates
+  messages sealed to the old one (`internal/keyd/box.go:17-18`).
+
 ## Upgrade
 
 Before switching from an older release that managed keys through the public
