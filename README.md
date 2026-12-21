@@ -24,7 +24,9 @@ users can reach your model.
 > [!WARNING]
 > **A test deployment, on Sepolia, with test ETH only.** One Phala H200 runs
 > `gpt-oss-120b` with
-> [v0.1.0-rc5](https://github.com/dmarzzz/LunarLLMGateway/tree/v0.1.0-rc5).
+> [v0.1.0-rc5](https://github.com/dmarzzz/LunarLLMGateway/tree/v0.1.0-rc5)
+> until its rental ends on 2026-12-23 at 23:00 UTC. After that no public
+> gateway is running.
 > Deposit, paid chat, settlement and withdrawal have run on this machine.
 > There is no mainnet deployment. The zkAPI proving setup is a development one,
 > and whoever made it may be able to forge proofs. This machine's app id ran a
@@ -60,6 +62,23 @@ The full list is in [docs/TRUST.md](docs/TRUST.md).
 | `deploy/phala` | the compose for Phala Cloud (dstack, Sepolia, vLLM) | ours; vLLM and nginx are upstream images pinned by digest |
 | `deploy/local`, `scripts/` | run the stack on a Linux box with Ollama, Anvil and Tor | ours |
 | Lunar Proxy | the user's local API | **upstream** [vbuterin/lunarproxy](https://github.com/vbuterin/lunarproxy), unmodified and not in this repo |
+
+## Try the metering service alone
+
+With Go 1.26+ and any OpenAI-compatible model server, `keyd` runs by itself on
+loopback. Set `upstream_base` and the model id in
+[`deploy/local/keyd.json`](deploy/local/keyd.json) first; the default is Ollama
+with `qwen2.5:7b`.
+
+```sh
+KEYD_MANAGEMENT_KEY="$(openssl rand -hex 32)" go run ./cmd/keyd \
+  --config deploy/local/keyd.json --state-dir run/standalone
+```
+
+`curl -fsS http://127.0.0.1:18722/readyz` in another terminal answers once the
+model server lists the model. This is the private management port, so keep it on
+loopback. There are no payments, TLS or attestation in this mode; the full
+setups below add them.
 
 ## Docs
 
