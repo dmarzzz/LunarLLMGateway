@@ -186,6 +186,11 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		s.reject(w, route, prefix, http.StatusBadRequest, "request body unreadable")
 		return
 	}
+	raw, peer, ok := s.boxes.open(raw, s.now().Unix())
+	if !ok {
+		s.reject(w, route, prefix, http.StatusBadRequest, "invalid or expired encrypted message")
+		return
+	}
 	cr, err := s.parseChatRequest(raw)
 	if err != nil {
 		var re *requestError
@@ -213,7 +218,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Settlement: charge the worst case unless the outcome proves otherwise.
-	st := &settlement{res: res, status: http.StatusOK, outcome: "ok"}
+	st := &settlement{peer: peer, res: res, status: http.StatusOK, outcome: "ok"}
 	defer func() {
 		charged := res.settle()
 		s.log.request(route, prefix, cr.model, st.status, len(raw), st.respBytes, charged, st.outcome)
@@ -261,6 +266,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 
 // settlement accumulates what handleChat logs and the charge it settles.
 type settlement struct {
+	peer      *[32]byte
 	res       *reservation
 	status    int
 	respBytes int
@@ -290,7 +296,7 @@ func (s *Server) forwardUpstreamError(w http.ResponseWriter, resp *http.Response
 	st.res.setCharge(0)
 	st.outcome = "upstream_error"
 	st.status = resp.StatusCode
-	if resp.StatusCode >= 500 || resp.StatusCode < 400 {
+	if st.peer != nil || resp.StatusCode >= 500 || resp.StatusCode < 400 {
 		n, _ := io.Copy(io.Discard, io.LimitReader(resp.Body, maxUpstreamBody))
 		st.respBytes = int(n)
 		writeError(w, http.StatusBadGateway, fmt.Sprintf("upstream returned status %d", resp.StatusCode))
@@ -336,6 +342,17 @@ func (s *Server) relayJSON(ctx context.Context, w http.ResponseWriter, resp *htt
 		}
 	} else {
 		st.outcome = "no_usage"
+	}
+	if st.peer != nil {
+		var ok bool
+		if st.outcome != "no_usage" {
+			data, ok = s.boxes.reply(data, st.peer)
+		}
+		if !ok {
+			st.status, st.outcome = http.StatusBadGateway, "bad_encrypted_reply"
+			writeError(w, st.status, "upstream response failed")
+			return
+		}
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(resp.StatusCode)

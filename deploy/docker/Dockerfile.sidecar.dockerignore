@@ -1,4 +1,3 @@
 # Everything but what Dockerfile.sidecar copies (run/ holds secrets).
 *
 !deploy/docker/sidecar.sh
-!deploy/docker/connect-shim.py

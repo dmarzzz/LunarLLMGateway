@@ -1,5 +1,5 @@
 #!/bin/sh
-# sidecar init|onion|shim: the glue of deploy/phala/compose.yml.
+# sidecar init|onion: the glue of deploy/phala/compose.yml.
 #
 #   init   one-shot, before everything else and on every boot. Idempotent: it
 #          makes keys only when they are missing and rewrites a file only when
@@ -12,9 +12,8 @@
 #              trusted.json   the operator manifest, as given
 #              stack.env      chain, vault and URLs for zkapi-run and signer
 #              keyd.json      keyd's config, from the compose
-#              leaf.crt ca.crt ca-bundle.crt onion-keyd.pub onion-hosts
+#              leaf.crt ca.crt onion-keyd.pub onion-hosts
 #   onion  Tor, publishing the edge's rpc, server and keyd listeners
-#   shim   serverd's CONNECT proxy to the edge (connect-shim.py)
 #
 # init reads DSTACK_APP_ID, DSTACK_GATEWAY_DOMAIN, LUNAR_ENDPOINTS (tls|onion),
 # LUNAR_MANIFEST_B64, LUNAR_TRUSTED_B64 and KEYD_CONFIG. All but
@@ -32,7 +31,6 @@ PKI=${LUNAR_PKI_DIR:-/pki}
 TLS=${LUNAR_TLS_DIR:-/tls}
 ONION=${LUNAR_ONION_DIR:-/onion}
 TMP=${LUNAR_TMP_DIR:-/tmp}
-ROOTS=${LUNAR_ROOTS:-/etc/ssl/certs/ca-certificates.crt}
 
 log() { echo "[sidecar] $*"; }
 die() { echo "[sidecar] error: $*" >&2; exit 1; }
@@ -143,7 +141,6 @@ certs() {
   fi
   put 644 "$CONFIG/leaf.crt" < "$TLS/leaf.crt"
   put 644 "$CONFIG/ca.crt" < "$PKI/ca.crt"
-  cat "$ROOTS" "$PKI/ca.crt" | put 644 "$CONFIG/ca-bundle.crt"
 }
 
 init() {
@@ -162,13 +159,13 @@ init() {
   # in the edge, inside this CVM. Without it TLS would end in the gateway.
   tls() { echo "$DSTACK_APP_ID-$1s.$DSTACK_GATEWAY_DOMAIN"; }
   case "$LUNAR_ENDPOINTS" in
-    tls) rpc=$(tls 18711) server=$(tls 18712) indexer=$(tls 18713) keyd=$(tls 18714) verifier=$(tls 18715) ;;
+    tls) rpc=$(tls 18711) server=$(tls 18712) indexer=$(tls 18713) keyd=$(tls 18714) ;;
     # As scripts/onion-up.sh: the server's origin also serves the indexer's
     # routes, and direct key mode never calls the verifier.
-    onion) rpc=$(onion_host rpc) server=$(onion_host server) keyd=$(onion_host keyd) indexer=$server verifier=$server ;;
+    onion) rpc=$(onion_host rpc) server=$(onion_host server) keyd=$(onion_host keyd) indexer=$server ;;
     *) die "LUNAR_ENDPOINTS is '$LUNAR_ENDPOINTS', want tls or onion" ;;
   esac
-  certs "DNS:$(tls 18711),DNS:$(tls 18712),DNS:$(tls 18713),DNS:$(tls 18714),DNS:$(tls 18715),DNS:$(onion_host rpc),DNS:$(onion_host server),DNS:$(onion_host keyd)"
+  certs "DNS:$(tls 18711),DNS:$(tls 18712),DNS:$(tls 18713),DNS:$(tls 18714),DNS:$(onion_host rpc),DNS:$(onion_host server),DNS:$(onion_host keyd)"
 
   printf '%s' "$LUNAR_MANIFEST_B64" | base64 -d > "$TMP/manifest.json" || die "LUNAR_MANIFEST_B64 is not base64"
   printf '%s' "$LUNAR_TRUSTED_B64" | base64 -d > "$TMP/trusted.json" || die "LUNAR_TRUSTED_B64 is not base64"
@@ -185,9 +182,9 @@ init() {
   # Wallets pin the manifest's bytes and attest binds their hash: the same
   # inputs must always give the same file.
   jq --arg rpc "https://$rpc" --arg server "https://$server" --arg indexer "https://$indexer" \
-    --arg keyd "https://$keyd" --arg verifier "https://$verifier" '
+    --arg keyd "https://$keyd" '
     .rpc_url = $rpc | .protocol_server_url = $server | .indexer_url = $indexer
-    | .privacy_mode.issuer_url = $keyd | .privacy_mode.verifier_url = $verifier
+    | .privacy_mode.issuer_url = $keyd | .privacy_mode.verifier_url = $server
     | .privacy_mode.openrouter_inference_base = $keyd + "/v1"' "$TMP/manifest.json" > "$TMP/lunar.json"
   put 644 "$CONFIG/lunar.json" < "$TMP/lunar.json"
   {
@@ -233,13 +230,8 @@ onion() {
 case "${1:-}" in
   init) init ;;
   onion) onion ;;
-  shim)
-    keyd=$(sed -n 's/^KEYD_HOST=//p' "$CONFIG/stack.env")
-    [ -n "$keyd" ] || die "no KEYD_HOST in $CONFIG/stack.env (did init succeed?)"
-    exec python3 /usr/local/lib/lunar/connect-shim.py "$keyd" 18757 edge 18714
-    ;;
   *)
-    echo "usage: sidecar init|onion|shim" >&2
+    echo "usage: sidecar init|onion" >&2
     exit 2
     ;;
 esac

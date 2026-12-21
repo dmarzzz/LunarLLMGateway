@@ -25,7 +25,8 @@ type Evidence struct {
 	Backend     string          `json:"backend"`
 	MockWarning string          `json:"mock_warning,omitempty"`
 	Binding     Binding         `json:"binding"`
-	ReportData  string          `json:"report_data"` // hex of the 32-byte sha256(JCS(binding))
+	LunarPubkey string          `json:"lunar_pubkey,omitempty"` // hex of keyd's ephemeral X25519 public key
+	ReportData  string          `json:"report_data"`            // hex of the 32-byte sha256(JCS(binding))
 	Mock        *MockEvidence   `json:"mock,omitempty"`
 	Dstack      *DstackEvidence `json:"dstack,omitempty"`
 }
@@ -39,8 +40,13 @@ type MockEvidence struct {
 }
 
 // DstackEvidence is what the dstack guest agent returned for this request.
+// Exactly one of Attestation and Quote is set: Attestation on dstack OS 0.6.0
+// or newer, Quote (with EventLog and VMConfig) on 0.5.x, whose guest agent has
+// no /v1 API.
 type DstackEvidence struct {
-	Attestation  string          `json:"attestation"` // hex, from POST /v1/Attest
+	Attestation  string          `json:"attestation,omitempty"` // hex, from POST /v1/Attest
+	Quote        string          `json:"quote,omitempty"`       // hex TDX quote, from POST /GetQuote
+	VMConfig     string          `json:"vm_config,omitempty"`   // from POST /GetQuote, as dstack-verifier wants it
 	ComposeHash  string          `json:"compose_hash,omitempty"`
 	AppCompose   string          `json:"app_compose,omitempty"`
 	AppID        string          `json:"app_id,omitempty"`

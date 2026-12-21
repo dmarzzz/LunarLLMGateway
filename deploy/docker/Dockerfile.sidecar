@@ -1,19 +1,15 @@
 # syntax=docker/dockerfile:1
-# Dockerfile.sidecar: the glue of deploy/phala/compose.yml, three roles of one
-# image (sidecar.sh): `init` makes the TLS and onion keys inside the CVM and
-# renders the public manifest, `onion` runs Tor, `shim` is serverd's CONNECT
-# proxy to the edge. The build context is the repository root:
+# init creates TLS and onion keys and renders the manifest. onion runs Tor.
 #   docker buildx build --platform linux/amd64 -f deploy/docker/Dockerfile.sidecar -t lunar-sidecar .
 FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
 # Alpine drops superseded versions from its mirrors, so a pinned package
 # version stops building; the published image is pinned by digest instead.
 # hadolint ignore=DL3018
-RUN apk add --no-cache ca-certificates jq openssl python3 tor \
+RUN apk add --no-cache ca-certificates jq openssl tor \
     && addgroup -g 10001 lunar \
     && adduser -D -H -u 10001 -G lunar lunar \
     && install -d -o 10001 -g 10001 -m 0700 /pki /tls /onion \
     && install -d -o 10001 -g 10001 -m 0755 /config
 COPY --chmod=0755 deploy/docker/sidecar.sh /usr/local/bin/sidecar
-COPY deploy/docker/connect-shim.py /usr/local/lib/lunar/connect-shim.py
 USER 10001:10001
 ENTRYPOINT ["sidecar"]

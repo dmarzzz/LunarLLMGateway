@@ -63,7 +63,7 @@ func setup(args []string, stdout io.Writer) (*config, error) {
 	onion := fs.String("onion-pubkey", "", "onion service public key (32 raw bytes or Tor hs_ed25519_public_key); its sha256 is bound")
 	mockKey := fs.String("mock-key", defaultMockKey(), "mock backend: ed25519 seed file (created if missing)")
 	sock := fs.String("dstack-sock", attest.DefaultDstackSock, "dstack backend: guest agent unix socket")
-	appCompose := fs.String("app-compose", "", "dstack backend: read app_compose from this file instead of /v1/Info")
+	appCompose := fs.String("app-compose", "", "dstack backend: read app_compose from this file instead of the guest agent's Info")
 	if err := fs.Parse(args); err != nil {
 		return nil, err
 	}
@@ -75,6 +75,10 @@ func setup(args []string, stdout io.Writer) (*config, error) {
 	}
 	if (*tlsCert == "") == (*onion == "") {
 		return nil, errors.New("exactly one of --tls-cert and --onion-pubkey is required")
+	}
+	keyURL, enabled := os.LookupEnv("LUNAR_KEY_URL")
+	if enabled && keyURL != "http://keyd:18722/v1/lunar-key" {
+		return nil, errors.New("LUNAR_KEY_URL must be http://keyd:18722/v1/lunar-key or unset")
 	}
 
 	var tmpl attest.Binding
@@ -119,7 +123,7 @@ func setup(args []string, stdout io.Writer) (*config, error) {
 	} else {
 		fmt.Fprintln(stdout, "onion_pubkey_sha256:", tmpl.OnionPubkeySHA256)
 	}
-	return &config{listen: *listen, handler: attest.NewHandler(tmpl, be)}, nil
+	return &config{listen: *listen, handler: attest.NewHandlerWithLunarKey(tmpl, be, keyURL)}, nil
 }
 
 // run sets up and serves until ctx is done.

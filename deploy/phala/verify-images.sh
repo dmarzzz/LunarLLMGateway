@@ -8,7 +8,8 @@
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
-REPO=dmarzzz/LunarLLMGateway
+REPO=${LUNAR_REPO:-dmarzzz/LunarLLMGateway}
+owner=$(tr '[:upper:]' '[:lower:]' <<<"${REPO%%/*}")
 die() { echo "[verify-images] error: $*" >&2; exit 1; }
 
 [ "$#" = 2 ] || { echo "usage: verify-images.sh TAG IMAGES_ENV" >&2; exit 2; }
@@ -22,7 +23,7 @@ commit=$(git -C "$ROOT" rev-parse --verify --quiet "refs/tags/$tag^{commit}") ||
 for name in SIDECAR ZKAPI SIGNER KEYD ATTEST EDGE; do
   digest=$(sed -n "s/^$name=sha256:\([0-9a-f]\{64\}\)\$/\1/p" "$images")
   [ "${#digest}" = 64 ] || die "$images has no single $name=sha256:<64 hex> line"
-  image=ghcr.io/dmarzzz/lunar-$(tr '[:upper:]' '[:lower:]' <<<"$name")
+  image=ghcr.io/$owner/lunar-$(tr '[:upper:]' '[:lower:]' <<<"$name")
   names=$(gh attestation verify "oci://$image@sha256:$digest" --repo "$REPO" \
     --signer-workflow "$REPO/.github/workflows/images.yml" --signer-digest "$commit" \
     --source-ref "refs/tags/$tag" --source-digest "$commit" --deny-self-hosted-runners \

@@ -1,6 +1,7 @@
 # Everything but what Dockerfile.gobin copies (run/ holds secrets).
 *
 !go.mod
+!go.sum
 !cmd
 !internal
 !third_party/zkapi/protocol/setup/v2-concession-dev/request.pk

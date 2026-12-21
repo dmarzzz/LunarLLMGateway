@@ -1,4 +1,6 @@
-# Running zkAPI with our own verifier: spec
+# Historical research on zkAPI verifier options
+
+This study predates the direct issuer implementation. For the current request path, see [DESIGN.md](../DESIGN.md).
 
 Date: 2026-12-17. This was read-only research. Sources:
 

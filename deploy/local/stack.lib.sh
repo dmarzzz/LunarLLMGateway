@@ -58,7 +58,7 @@ ports_of() {
     keyd) echo "$KEYD_PORT" ;;
     serverd) echo "$SERVERD_PORT" ;;
     attest) echo "$ATTEST_PORT" ;;
-    edge) echo "$RPC_TLS_PORT $SERVERD_TLS_PORT $INDEXER_TLS_PORT $KEYD_TLS_PORT $VERIFIER_TLS_PORT" ;;
+    edge) echo "$RPC_TLS_PORT $SERVERD_TLS_PORT $INDEXER_TLS_PORT $KEYD_TLS_PORT" ;;
     *) return 1 ;;
   esac
 }
