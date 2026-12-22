@@ -189,7 +189,8 @@ func (c *checker) call(ctx context.Context, bearer, method, path string, body an
 }
 
 // keyData holds the fields of a key object that serverd reads
-// (openrouter.rs:44-62). Pointers tell an absent or null field from a zero.
+// (openrouter.rs:44-62). Pointers tell an absent or null field from a zero
+// where serverd accepts both; UnmarshalJSON refuses a null where it does not.
 type keyData struct {
 	Hash        string   `json:"hash"`
 	Name        string   `json:"name"`
@@ -199,6 +200,42 @@ type keyData struct {
 	Usage       *float64 `json:"usage"`
 	BYOKUsage   *float64 `json:"byok_usage"`
 	Disabled    bool     `json:"disabled"`
+}
+
+// nullField is an explicit JSON null in a field of a key object that serverd
+// declares as a plain string or bool.
+type nullField string
+
+func (f nullField) Error() string {
+	return fmt.Sprintf("the %q of a key object is null; serverd takes a missing field as empty or false, and fails the whole response on a null", string(f))
+}
+
+// UnmarshalJSON refuses the nulls that serverd's parser refuses. Its
+// #[serde(default)] covers a field that is missing, not one that is null, and
+// only usage, byok_usage, limit and expires_at are declared as Option
+// (openrouter.rs:44-62).
+func (d *keyData) UnmarshalJSON(raw []byte) error {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return err
+	}
+	for _, f := range []string{"hash", "name", "include_byok_in_limit", "disabled"} {
+		if string(fields[f]) == "null" {
+			return nullField(f)
+		}
+	}
+	type plain keyData
+	return json.Unmarshal(raw, (*plain)(d))
+}
+
+// shapeError reports a null that serverd refuses as such, and anything else
+// as a response of the wrong shape.
+func shapeError(err error, shape string) error {
+	var null nullField
+	if errors.As(err, &null) {
+		return null
+	}
+	return errors.New(shape)
 }
 
 // createKey is create_key (openrouter.rs:91-154). The plaintext key never
@@ -220,8 +257,8 @@ func (c *checker) createKey(ctx context.Context, name string, limit float64, exp
 		Key  *string  `json:"key"`
 		Data *keyData `json:"data"`
 	}
-	if json.Unmarshal(raw, &env) != nil || env.Key == nil || env.Data == nil {
-		return "", "", took, errors.New(`create response is not {"key": "...", "data": {...}}`)
+	if err := json.Unmarshal(raw, &env); err != nil || env.Key == nil || env.Data == nil {
+		return "", "", took, shapeError(err, `create response is not {"key": "...", "data": {...}}`)
 	}
 	d := env.Data
 	if d.Hash != "" {
@@ -260,8 +297,8 @@ func (c *checker) keyUsage(ctx context.Context, hash string) (usd float64, disab
 	var env struct {
 		Data *keyData `json:"data"`
 	}
-	if json.Unmarshal(raw, &env) != nil || env.Data == nil {
-		return 0, false, errors.New(`usage response is not {"data": {...}}`)
+	if err := json.Unmarshal(raw, &env); err != nil || env.Data == nil {
+		return 0, false, shapeError(err, `usage response is not {"data": {...}}`)
 	}
 	d := env.Data
 	if d.Usage == nil || d.BYOKUsage == nil || *d.Usage < 0 || *d.BYOKUsage < 0 {
@@ -282,8 +319,8 @@ func (c *checker) disableKey(ctx context.Context, hash string) error {
 	var env struct {
 		Data *keyData `json:"data"`
 	}
-	if json.Unmarshal(raw, &env) != nil || env.Data == nil {
-		return errors.New(`disable response is not {"data": {...}}`)
+	if err := json.Unmarshal(raw, &env); err != nil || env.Data == nil {
+		return shapeError(err, `disable response is not {"data": {...}}`)
 	}
 	if !env.Data.Disabled {
 		return errors.New("disable response does not carry data.disabled true")
@@ -329,8 +366,11 @@ func (c *checker) hashesNamed(ctx context.Context, name string) (hashes []string
 			Data json.RawMessage `json:"data"`
 		}
 		var page []keyData
-		if json.Unmarshal(raw, &env) != nil || len(env.Data) == 0 || env.Data[0] != '[' || json.Unmarshal(env.Data, &page) != nil {
+		if json.Unmarshal(raw, &env) != nil || len(env.Data) == 0 || env.Data[0] != '[' {
 			return nil, pages, errors.New(`list response is not {"data": [...]}`)
+		}
+		if err := json.Unmarshal(env.Data, &page); err != nil {
+			return nil, pages, shapeError(err, `list response is not {"data": [...]}`)
 		}
 		if len(page) == 0 {
 			return hashes, pages + 1, nil

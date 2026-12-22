@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -39,6 +40,7 @@ type toy struct {
 	faultIgnoreOffset  bool // return the first page for every offset
 	faultSilentDelete  bool // answer a delete with 200 and an empty object
 	faultDeleteMissing bool // answer 500 for a key that is gone
+	faultNullName      bool // list a key of another system with "name": null
 
 	mu    sync.Mutex
 	keys  map[string]*toyKey
@@ -54,12 +56,17 @@ type toyKey struct {
 	byok     bool
 	usage    float64
 	disabled bool
+	nameless bool // listed with "name": null
 }
 
 func newToy(t *testing.T, mutate func(*toy)) *httptest.Server {
 	y := &toy{latency: 800 * time.Millisecond, keys: map[string]*toyKey{}}
 	if mutate != nil {
 		mutate(y)
+	}
+	if y.faultNullName {
+		y.keys["another-system"] = &toyKey{nameless: true, limit: 1, echo: "2030-01-01T00:00:00.000Z"}
+		y.order = append(y.order, "another-system")
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/keys", y.mgmt(y.create))
@@ -97,6 +104,9 @@ func (y *toy) view(hash string, k *toyKey) map[string]any {
 	}
 	if y.faultNoBYOKUsage {
 		delete(v, "byok_usage")
+	}
+	if k.nameless {
+		v["name"] = nil
 	}
 	return v
 }
@@ -326,6 +336,7 @@ func TestLevelOneCatchesEachFault(t *testing.T) {
 		{"create", func(y *toy) { y.faultNoBYOK = true }},
 		{"get", func(y *toy) { y.faultNoBYOKUsage = true }},
 		{"list", func(y *toy) { y.faultIgnoreOffset = true }},
+		{"list", func(y *toy) { y.faultNullName = true }},
 		{"disable", func(y *toy) { y.faultDisableEcho = true }},
 		{"delete", func(y *toy) { y.faultSilentDelete = true }},
 		{"delete-again", func(y *toy) { y.faultDeleteMissing = true }},
@@ -337,6 +348,22 @@ func TestLevelOneCatchesEachFault(t *testing.T) {
 				t.Fatalf("check %s did not fail: %+v", tc.check, r)
 			}
 		})
+	}
+}
+
+// The four fields serverd declares as a plain string or bool may be missing
+// and may not be null; the four it declares as Option may be either.
+func TestKeyObjectRefusesTheNullsServerdRefuses(t *testing.T) {
+	for _, field := range []string{"hash", "name", "include_byok_in_limit", "disabled"} {
+		var page []keyData
+		err := json.Unmarshal([]byte(`[{"hash": "a", "name": "n"}, {"`+field+`": null}]`), &page)
+		if null := nullField(""); !errors.As(err, &null) || string(null) != field {
+			t.Errorf("a null %s: error %v, want the null reported", field, err)
+		}
+	}
+	var d keyData
+	if err := json.Unmarshal([]byte(`{"usage": null, "byok_usage": null, "limit": null, "expires_at": null}`), &d); err != nil {
+		t.Errorf("missing plain fields and null optional fields: %v, want no error", err)
 	}
 }
 
