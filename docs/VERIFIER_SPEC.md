@@ -241,17 +241,7 @@ Base: `deployment.privacy_mode.issuer_url` from the embedded manifest (`internal
 
 ### 2.4 Key front end: called by serverd in direct mode (Option B)
 
-`zkapi serverd --openrouter-api-base https://keys.ours/api` plus `--openrouter-management-key` or `ZKAPI_OPENROUTER_MANAGEMENT_KEY` (`zkapi-cli/src/main.rs:71-76`). The OpenRouter Management Keys API shape, as used by `crates/zkapi-serverd/src/openrouter.rs`:
-
-| Call | Request | Response must contain |
-|---|---|---|
-| `POST {base}/v1/keys` | `{"name","limit":USD,"expires_at":"<ISO8601>","include_byok_in_limit":true}` | `{"key":"…","data":{"hash","limit"(== requested),"expires_at"(== requested),"include_byok_in_limit":true}}`. On a mismatch serverd deletes the key (`:91-155`) |
-| `GET {base}/v1/keys/{hash}` | none | `{"data":{"usage":USD,"byok_usage":USD}}`. Both finite and ≥ 0; usage is the sum (`:156-204`) |
-| `PATCH {base}/v1/keys/{hash}` | `{"disabled":true}` | 2xx (`:206-…`) |
-| `DELETE {base}/v1/keys/{hash}` | none | 2xx |
-| `GET {base}/v1/keys?offset=N` | none | `{"data":[{hash,name,…}]}` for retirement by name (`:317-340` region) |
-
-serverd reports the inference base to the client as `{base}/v1` (`openrouter.rs:79-81`, `processor_v2.rs:1429-1434`). So vLLM has to answer at `https://keys.ours/api/v1/chat/completions` and `/v1/models`, enforce each child key's `limit` and `expires_at`, and report its `usage` in USD.
+The calls serverd makes to the key front end, the echoes it checks, the timing, and who loses money when the front end misbehaves are described in one place: [ISSUER-CONTRACT.md](ISSUER-CONTRACT.md), written against the pinned zkAPI commit. The table that stood here was read from `cb8c379` before keyd existed. It left out the `disabled` echo, the delete confirmation and the separate inference base.
 
 ### 2.5 serverd endpoints the companion reads
 
