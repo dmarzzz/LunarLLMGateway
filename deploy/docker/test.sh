@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
-# test.sh: tests of sidecar.sh, zkapi-run.sh, verify-images.sh, clientd.sh and
-# the inline commands and health checks of deploy/phala/compose.yml, and of the
-# log settings in docs/PHALA.md's commands, without Docker and without Tor. Each
-# service program is a stub that prints its arguments; `zkapi db init` and
-# zkapi-challenged also run for real when run/bin has them.
+# test.sh: tests of sidecar.sh, zkapi-run.sh, verify-images.sh, clientd.sh,
+# check-public.sh and the inline commands and health checks of
+# deploy/phala/compose.yml, in its Phala renders and in the plain one
+# (docs/PLAIN.md), and of the log settings in docs/PHALA.md's commands, without
+# Docker and without Tor. Each service program is a stub that prints its
+# arguments; `zkapi db init` and zkapi-challenged also run for real when run/bin
+# has them.
 #   scripts/ob 'bash deploy/docker/test.sh'
 # TEST_SH="busybox sh" runs the scripts in another shell than sh.
 set -euo pipefail
@@ -149,6 +151,136 @@ grep -A1 '^arg --openrouter-api-base$' "$T/out" | grep -qxF 'arg http://keyd:187
 grep -A1 '^arg --openrouter-inference-base$' "$T/out" | grep -qxF "arg https://$APP_ID-18714s.gw-1.example.network/v1" || die "public inference URL"
 ok "private management and public inference"
 
+# The deployment outside a confidential VM (docs/PLAIN.md): no dstack variable,
+# the names and the certificate come from the operator.
+PLAIN_MANIFEST=$(jq -c '.proof_setup = {setup_id: "dev"}' <<<"$MANIFEST")
+# The sidecar image has OpenSSL. LibreSSL, as on macOS, cannot check a name.
+mkdir "$T/ssl"
+for candidate in "$(command -v openssl)" /opt/homebrew/bin/openssl /usr/local/opt/openssl/bin/openssl; do
+  if [ -x "$candidate" ] && "$candidate" x509 -help 2>&1 | grep -q -- -checkhost; then
+    ln -s "$candidate" "$T/ssl/openssl"
+    break
+  fi
+done
+# plain MANIFEST [NAME=VALUE...]: a first boot on fresh volumes. TLS ends in
+# front unless the values say otherwise.
+plain() {
+  local manifest=$1
+  shift
+  rm -rf "$T/v"
+  mkdir -p "$T"/v/{config,pki,tls,onion,tmp}
+  env -u DSTACK_APP_ID -u DSTACK_GATEWAY_DOMAIN PATH="$T/ssl:$T/bin:$PATH" LUNAR_CONFIG_DIR="$T/v/config" \
+    LUNAR_PKI_DIR="$T/v/pki" LUNAR_TLS_DIR="$T/v/tls" LUNAR_ONION_DIR="$T/v/onion" LUNAR_TMP_DIR="$T/v/tmp" \
+    LUNAR_ENDPOINTS=plain KEYD_CONFIG='{}' LUNAR_HOST_RPC=rpc.gw.example LUNAR_HOST_SERVER=server.gw.example \
+    LUNAR_HOST_KEYD=keyd.gw.example LUNAR_TLS_IN_FRONT=yes \
+    LUNAR_MANIFEST_B64="$(printf '%s' "$manifest" | base64 | tr -d '\n')" \
+    LUNAR_TRUSTED_B64="$(trusted "$manifest" | base64 | tr -d '\n')" "$@" \
+    "${SH[@]}" "$ROOT/deploy/docker/sidecar.sh" init > "$T/out" 2>&1
+}
+plain_refused() { # plain_refused WHAT REASON MANIFEST [NAME=VALUE...]
+  local what=$1 reason=$2
+  shift 2
+  if plain "$@"; then die "plain init accepted $what"; fi
+  [ ! -e "$T/v/config/stack.env" ] || die "plain init wrote stack.env for $what"
+  grep -q "^\[sidecar\] error: .*$reason" "$T/out" || { cat "$T/out" >&2; die "wrong reason for $what"; }
+  ok "plain init refuses $what"
+}
+plain "$PLAIN_MANIFEST" || { cat "$T/out" >&2; die "plain init"; }
+diff - "$T/v/config/stack.env" <<EOT || die "plain stack.env"
+CHAIN_ID=11155111
+VAULT=$VAULT
+DEPLOY_BLOCK=7
+PRICE_FEED=$VAULT
+PRICE_FEED_DECIMALS=8
+PRICE_MAX_AGE=3600
+REQUEST_CHARGE_CAP=6
+KEYD_HOST=keyd.gw.example
+KEYD_BASE=https://keyd.gw.example
+EOT
+jq -e '.rpc_url == "https://rpc.gw.example" and .protocol_server_url == "https://server.gw.example"
+  and .indexer_url == .protocol_server_url and .privacy_mode.verifier_url == .protocol_server_url
+  and .privacy_mode.issuer_url == "https://keyd.gw.example"
+  and .privacy_mode.openrouter_inference_base == "https://keyd.gw.example/v1"' "$T/v/config/lunar.json" >/dev/null \
+  || die "plain manifest"
+if [ -n "$(ls "$T/v/onion")" ] || [ -e "$T/v/config/onion-hosts" ]; then die "plain init made onion keys"; fi
+grep -q 'no attestation: the operator can read prompts' "$T/out" || die "plain init does not say what it lacks"
+openssl verify -CAfile "$T/v/pki/ca.crt" "$T/v/tls/leaf.crt" >/dev/null 2>&1 || die "plain init, TLS in front: the leaf"
+for name in rpc server keyd; do
+  openssl x509 -in "$T/v/tls/leaf.crt" -noout -text | grep -q "DNS:$name.gw.example" || die "plain leaf lacks $name"
+done
+ok "plain init takes the operator's names and needs no dstack variable"
+cp -R "$T/v/config" "$T/plain"
+run plain "${SH[@]}" "$ROOT/deploy/docker/zkapi-run.sh" server || { cat "$T/out" >&2; die "zkapi-run server, plain"; }
+grep -A1 '^arg --openrouter-inference-base$' "$T/out" | grep -qxF 'arg https://keyd.gw.example/v1' || die "plain inference URL"
+ok "serverd advertises the operator's inference name"
+
+# The development proof setup is served on Sepolia only.
+for chain in 1 31337 8453; do
+  plain_refused "chain $chain with the development proof setup" "only Sepolia" "$(jq -c --argjson c "$chain" '.chain_id = $c' <<<"$PLAIN_MANIFEST")"
+done
+plain_refused "chain 1 with no proof setup named" "only Sepolia" "$(jq -c '.chain_id = 1' <<<"$MANIFEST")"
+plain_refused "chain 1 with an empty setup id" "only Sepolia" "$(jq -c '.chain_id = 1 | .proof_setup.setup_id = ""' <<<"$PLAIN_MANIFEST")"
+plain "$(jq -c '.chain_id = 1 | .proof_setup.setup_id = "ceremony-1"' <<<"$PLAIN_MANIFEST")" \
+  || { cat "$T/out" >&2; die "the Sepolia rule reaches past the development setup"; }
+ok "the chain rule is tied to the development setup"
+
+plain_refused "one name for two origins" "three different names" "$PLAIN_MANIFEST" LUNAR_HOST_KEYD=server.gw.example
+plain_refused "a missing name" "LUNAR_HOST_RPC" "$PLAIN_MANIFEST" LUNAR_HOST_RPC=
+# shellcheck disable=SC2016
+for bad in 'RPC.gw.example' 'rpc.gw.example.' '.gw.example' 'rpc..example' localhost 'rpc.gw.example:8443' 'rpc.gw.example/x' \
+  '$(id).example' "rpc.gw.example${nl}x.example" "rpc.gw.example$nl"; do
+  plain_refused "the name '$bad'" "LUNAR_HOST_RPC is not a host name" "$PLAIN_MANIFEST" LUNAR_HOST_RPC="$bad"
+done
+plain_refused "no certificate and no word on TLS" "no certificate" "$PLAIN_MANIFEST" LUNAR_TLS_IN_FRONT=
+plain_refused "LUNAR_TLS_IN_FRONT=no" "no certificate" "$PLAIN_MANIFEST" LUNAR_TLS_IN_FRONT=no
+plain_refused "a certificate without its key" "come together" "$PLAIN_MANIFEST" LUNAR_TLS_IN_FRONT= LUNAR_TLS_CERT_B64=eA==
+
+if [ -x "$T/ssl/openssl" ]; then
+  ssl=$T/ssl/openssl
+  mkdir "$T/ca"
+  # issue NAME CA SAN: a leaf of the test CA named CA, as a public CA would.
+  issue() {
+    [ -s "$T/ca/$2.key" ] || {
+      "$ssl" ecparam -name prime256v1 -genkey -noout -out "$T/ca/$2.key"
+      "$ssl" req -x509 -new -key "$T/ca/$2.key" -sha256 -days 2 -subj "/CN=test $2" \
+        -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign" -out "$T/ca/$2.crt"
+    }
+    "$ssl" ecparam -name prime256v1 -genkey -noout -out "$T/ca/$1.key"
+    printf '[req]\nprompt = no\ndistinguished_name = dn\n[dn]\nCN = gw\n[leaf]\nbasicConstraints = critical, CA:FALSE\nsubjectAltName = %s\n' "$3" > "$T/ca/$1.cnf"
+    "$ssl" req -new -key "$T/ca/$1.key" -config "$T/ca/$1.cnf" -out "$T/ca/$1.csr"
+    "$ssl" x509 -req -in "$T/ca/$1.csr" -CA "$T/ca/$2.crt" -CAkey "$T/ca/$2.key" -set_serial "0x$("$ssl" rand -hex 8)" \
+      -days 1 -sha256 -extfile "$T/ca/$1.cnf" -extensions leaf -out "$T/ca/$1.crt" 2>/dev/null
+  }
+  b64() { base64 < "$1" | tr -d '\n'; }
+  own() { # own CERT KEY [CA]: the values of an operator's certificate
+    echo LUNAR_TLS_IN_FRONT= "LUNAR_TLS_CERT_B64=$(b64 "$T/ca/$1.crt")" "LUNAR_TLS_KEY_B64=$(b64 "$T/ca/$2.key")" \
+      "LUNAR_PUBLIC_CA_FILE=$T/ca/${3:-public}.crt"
+  }
+  issue three public DNS:rpc.gw.example,DNS:server.gw.example,DNS:keyd.gw.example
+  issue wild public 'DNS:*.gw.example'
+  issue two public DNS:rpc.gw.example,DNS:server.gw.example
+  issue stranger private DNS:rpc.gw.example,DNS:server.gw.example,DNS:keyd.gw.example
+  for cert in three wild; do
+    read -r -a values <<<"$(own "$cert" "$cert")"
+    plain "$PLAIN_MANIFEST" "${values[@]}" || { cat "$T/out" >&2; die "plain init with the operator's certificate ($cert)"; }
+    for pair in "$cert.crt tls/leaf.crt" "$cert.key tls/leaf.key" "$cert.crt config/leaf.crt"; do
+      cmp -s "$T/ca/${pair% *}" "$T/v/${pair#* }" || die "the operator's ${pair% *} is not the edge's ${pair#* }"
+    done
+    [ ! -e "$T/v/pki/ca.key" ] || die "plain init made a CA beside the operator's certificate"
+  done
+  ok "plain init installs the operator's certificate and key"
+  read -r -a values <<<"$(own three wild)"
+  plain_refused "a key of another certificate" "not the key" "$PLAIN_MANIFEST" "${values[@]}"
+  read -r -a values <<<"$(own two two)"
+  plain_refused "a certificate that lacks a name" "does not name keyd.gw.example" "$PLAIN_MANIFEST" "${values[@]}"
+  read -r -a values <<<"$(own stranger stranger)"
+  plain_refused "a certificate of a CA that is not public" "no public CA" "$PLAIN_MANIFEST" "${values[@]}"
+  plain_refused "a certificate that is no PEM" "not a PEM certificate" "$PLAIN_MANIFEST" LUNAR_TLS_IN_FRONT= \
+    LUNAR_TLS_CERT_B64=eA== LUNAR_TLS_KEY_B64=eA==
+else
+  echo "skip the operator's certificate (needs an openssl with x509 -checkhost, as the sidecar image has)"
+fi
+
 # The inline commands, as docker compose passes them: $$ is $.
 python3 -c 'import yaml' || die "needs python3 with PyYAML"
 inline() { # inline PYTHON: an expression over the services s
@@ -285,6 +417,69 @@ cp "$T/images.env" "$bundle/"
   if PATH="$T/gh:$PATH" deploy/phala/prepare.sh v1.2.3 > "$T/out" 2>&1; then die "accepted mismatched compose"; fi
 )
 ok "prepare verifies the tagged fork build and rejects a different compose"
+
+# The plain render: the same template without the dstack parts.
+(cd "$T/repo" && LUNAR_REPO=MyOrg/Gateway deploy/phala/render.sh --plain "$T/images.env") > "$T/out" 2>&1 \
+  || { cat "$T/out" >&2; die "render --plain"; }
+python3 - "$T/repo/run/phala" "$ROOT/deploy/phala" > "$T/plain.env" <<'PY' || die "the plain render"
+import re, sys, yaml
+run, deploy = sys.argv[1:]
+phala = open(run + "/compose.yml").read()
+plain = open(run + "/compose.plain.yml").read()
+for word in ("#plain", ">>> dstack", "<<< dstack", "LUNAR_HOST_", "--attest=none"):
+    assert word not in phala, "the Phala render holds " + word
+for word in ("#plain", "dstack", "DSTACK", "vllm:", "__"):
+    assert word not in plain, "the plain render holds " + word
+assert "the operator can read prompts" in plain.split("\n\n")[0], "the plain render does not say what it is"
+p, d = yaml.safe_load(phala)["services"], yaml.safe_load(plain)["services"]
+assert set(p) - set(d) == {"attest", "onion", "vllm"} and set(d) <= set(p), sorted(d)
+assert d["init"]["environment"]["LUNAR_ENDPOINTS"] == "plain" and p["init"]["environment"]["LUNAR_ENDPOINTS"] == "tls"
+assert "--attest=none" in d["edge"]["command"] and "--attest=attest:18723" in p["edge"]["command"]
+assert [a for a in d["edge"]["command"] if not a.startswith("--attest=")] == \
+    [a for a in p["edge"]["command"] if not a.startswith("--attest=")]
+assert "attest" not in d["edge"]["depends_on"] and "attest" in p["edge"]["depends_on"]
+for name in d:
+    if name not in ("init", "keyd", "edge"):
+        assert d[name] == p[name], name + " differs between the renders"
+# Every variable of the plain render is in one of the two example files.
+known = set(re.findall(r"^#?([A-Z0-9_]+)=", open(deploy + "/env.example").read() + open(deploy + "/env.plain.example").read(), re.M))
+used = set(re.findall(r"\$\{([A-Z0-9_]+)", "\n".join(l for l in plain.split("\n") if not l.lstrip().startswith("#"))))
+assert used <= known, "not in an example file: %s" % sorted(used - known)
+# init's environment as docker compose would pass it, from the values below.
+for name, value in d["init"]["environment"].items():
+    m = re.fullmatch(r"\$\{([A-Z0-9_]+)(:-)?\}", value)
+    print("%s=%s" % (name, "@" + m.group(1) if m else value))
+PY
+# The start-up script under exactly the variables that the plain render passes.
+rm -rf "$T/v"
+mkdir -p "$T"/v/{config,pki,tls,onion,tmp}
+# shellcheck source=/dev/null
+keyd_example=$(set -a; . "$ROOT/deploy/phala/env.plain.example"; printf '%s' "$KEYD_CONFIG")
+values=()
+while IFS='=' read -r name value; do
+  case "$value" in
+    @LUNAR_MANIFEST_B64) value=$(printf '%s' "$PLAIN_MANIFEST" | base64 | tr -d '\n') ;;
+    @LUNAR_TRUSTED_B64) value=$(trusted "$PLAIN_MANIFEST" | base64 | tr -d '\n') ;;
+    @LUNAR_HOST_*) value=$(tr 'A-Z_' 'a-z-' <<<"${value#@LUNAR_HOST_}").gw.example ;;
+    @LUNAR_TLS_IN_FRONT) value=yes ;;
+    @KEYD_CONFIG) value=$keyd_example ;;
+    @*) value= ;;
+  esac
+  values+=("$name=$value")
+done < "$T/plain.env"
+env -i PATH="$T/bin:$PATH" LUNAR_CONFIG_DIR="$T/v/config" LUNAR_PKI_DIR="$T/v/pki" LUNAR_TLS_DIR="$T/v/tls" \
+  LUNAR_ONION_DIR="$T/v/onion" LUNAR_TMP_DIR="$T/v/tmp" "${values[@]}" \
+  "${SH[@]}" "$ROOT/deploy/docker/sidecar.sh" init > "$T/out" 2>&1 || { cat "$T/out" >&2; die "init under the plain render's variables"; }
+grep -qx 'KEYD_HOST=keyd.gw.example' "$T/v/config/stack.env" || die "plain render: KEYD_HOST"
+jq -e '.listen == "0.0.0.0:18722" and .state_dir == "/data" and .upstream_key_env == "KEYD_UPSTREAM_KEY"' \
+  "$T/v/config/keyd.json" >/dev/null || die "plain render: keyd.json"
+ok "the plain render drops the dstack parts and its init starts with no dstack variable"
+for file in docs/PLAIN.md deploy/phala/env.plain.example deploy/phala/render.sh; do
+  tr '\n#' '  ' < "$ROOT/$file" | tr -s ' ' | grep -q 'the operator can read prompts' \
+    || die "$file does not say that the operator can read prompts"
+done
+tr '\n' ' ' < "$ROOT/docs/PLAIN.md" | grep -q 'has not been run on a public chain' || die "docs/PLAIN.md does not say that it was not run"
+ok "every description of the plain mode says that the operator can read prompts"
 if verify_images v9.9.9 "$T/images.env"; then die "verify-images accepts an unknown tag"; fi
 git -C "$T/repo" -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false \
   commit -q --allow-empty -m later
@@ -496,6 +691,24 @@ JS
   expect unhealthy signer '{"code":200,"body":{"jsonrpc":"2.0","id":1,"result":{"warnings":["balance_below_required"]}}}'
   expect unhealthy signer '{"code":200,"body":{"jsonrpc":"2.0","id":1,"error":{"code":-32603}}}'
   ok "challenger and signer health checks"
+
+  # check-public.sh: a private path may only be refused.
+  public() { bash "$ROOT/deploy/phala/check-public.sh" "$@" > "$T/out" 2>&1; }
+  for code in 404 403; do
+    echo "{\"code\":$code,\"body\":{}}" > "$T/reply"
+    public "http://127.0.0.1:$port" "http://127.0.0.1:$port/" || { cat "$T/out" >&2; die "check-public fails on $code"; }
+  done
+  grep -q 'all 34 requests on 2 origins were refused' "$T/out" || { cat "$T/out" >&2; die "check-public did not ask every path"; }
+  for code in 200 204 301 401 405 502 503; do
+    echo "{\"code\":$code,\"body\":{}}" > "$T/reply"
+    if public "http://127.0.0.1:$port"; then die "check-public passes a private path that answers $code"; fi
+    grep -q "^FAIL GET http://127.0.0.1:$port/v1/keys: HTTP $code" "$T/out" || { cat "$T/out" >&2; die "check-public does not name the path on $code"; }
+  done
+  if public http://127.0.0.1:1; then die "check-public passes a gateway that does not answer"; fi
+  code=0
+  public || code=$?
+  [ "$code" = 2 ] || die "check-public without an origin"
+  ok "check-public passes only refusals"
 else
   echo "skip the health checks (needs node)"
 fi

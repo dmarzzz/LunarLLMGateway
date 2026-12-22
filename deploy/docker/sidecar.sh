@@ -21,6 +21,14 @@
 # able to run code here or in a reader of /config. So they are checked as whole
 # strings (grep would accept any matching line), and stack.env is data that its
 # readers parse and never source. test.sh covers both.
+#
+# LUNAR_ENDPOINTS=plain is the deployment outside a confidential VM
+# (docs/PLAIN.md): no dstack variables, no onion keys, no attestation, and the
+# operator can read prompts. init then reads LUNAR_HOST_RPC, LUNAR_HOST_SERVER
+# and LUNAR_HOST_KEYD, the operator's public names, and either
+# LUNAR_TLS_CERT_B64 with LUNAR_TLS_KEY_B64, a certificate of a public CA for
+# those names with its key, or LUNAR_TLS_IN_FRONT=yes when TLS ends in the
+# operator's own proxy in front of the edge.
 set -eu
 umask 077
 # Character ranges in patterns mean ASCII.
@@ -143,17 +151,63 @@ certs() {
   put 644 "$CONFIG/ca.crt" < "$PKI/ca.crt"
 }
 
-init() {
-  for v in DSTACK_APP_ID DSTACK_GATEWAY_DOMAIN LUNAR_ENDPOINTS LUNAR_MANIFEST_B64 LUNAR_TRUSTED_B64 KEYD_CONFIG; do
-    eval "value=\${$v:-}"
-    [ -n "$value" ] || die "missing environment variable $v"
+# own_cert HOST...: install the operator's certificate and key as the edge's.
+# Each check stops a start that clients would refuse later: a key of another
+# certificate, a name the certificate lacks, an expired certificate, or a chain
+# that the public CAs do not complete (a missing intermediate, a private CA).
+own_cert() {
+  printf '%s' "$LUNAR_TLS_CERT_B64" | base64 -d > "$TMP/own.crt" || die "LUNAR_TLS_CERT_B64 is not base64"
+  printf '%s' "$LUNAR_TLS_KEY_B64" | base64 -d > "$TMP/own.key" || die "LUNAR_TLS_KEY_B64 is not base64"
+  pub=$(openssl x509 -in "$TMP/own.crt" -noout -pubkey 2>/dev/null) || die "LUNAR_TLS_CERT_B64 is not a PEM certificate"
+  [ "$pub" = "$(openssl pkey -in "$TMP/own.key" -pubout 2>/dev/null)" ] \
+    || die "LUNAR_TLS_KEY_B64 is not the key of the certificate"
+  openssl x509 -in "$TMP/own.crt" -noout -checkend 0 >/dev/null || die "the certificate has expired"
+  for host in "$@"; do
+    openssl x509 -in "$TMP/own.crt" -noout -checkhost "$host" 2>/dev/null | grep -q ' does match certificate' \
+      || die "the certificate does not name $host"
   done
+  openssl verify -CAfile "${LUNAR_PUBLIC_CA_FILE:-/etc/ssl/certs/ca-certificates.crt}" \
+    -untrusted "$TMP/own.crt" "$TMP/own.crt" >/dev/null 2>&1 \
+    || die "no public CA completes the certificate's chain: give the leaf first, then its intermediates"
+  mv -f "$TMP/own.key" "$TLS/leaf.key"
+  put 600 "$TLS/leaf.crt" < "$TMP/own.crt"
+  put 644 "$CONFIG/leaf.crt" < "$TLS/leaf.crt"
+}
+
+# The names of a deployment outside a confidential VM, and its certificate.
+plain_endpoints() {
+  for v in LUNAR_HOST_RPC LUNAR_HOST_SERVER LUNAR_HOST_KEYD; do
+    eval "value=\${$v:-}"
+    case "$value" in
+      '' | *[!a-z0-9.-]* | [.-]* | *[.-] | *..*) die "$v is not a host name in lower case" ;;
+      *.*) ;;
+      *) die "$v is not a host name in lower case" ;;
+    esac
+  done
+  rpc=$LUNAR_HOST_RPC server=$LUNAR_HOST_SERVER keyd=$LUNAR_HOST_KEYD indexer=$server
+  # zkapi-clientd's CONNECT bridge reaches port 443 only and the edge has one
+  # port for each origin, so one name cannot serve two of them.
+  if [ "$rpc" = "$server" ] || [ "$rpc" = "$keyd" ] || [ "$server" = "$keyd" ]; then
+    die "LUNAR_HOST_RPC, LUNAR_HOST_SERVER and LUNAR_HOST_KEYD must be three different names"
+  fi
+  if [ -n "${LUNAR_TLS_CERT_B64:-}" ] && [ -n "${LUNAR_TLS_KEY_B64:-}" ]; then
+    own_cert "$rpc" "$server" "$keyd"
+  elif [ -n "${LUNAR_TLS_CERT_B64:-}${LUNAR_TLS_KEY_B64:-}" ]; then
+    die "LUNAR_TLS_CERT_B64 and LUNAR_TLS_KEY_B64 come together"
+  elif [ "${LUNAR_TLS_IN_FRONT:-}" = yes ]; then
+    # The edge speaks TLS only. This CA is for the hop from the operator's
+    # proxy to the edge; no client sees it.
+    certs "DNS:$rpc,DNS:$server,DNS:$keyd"
+  else
+    die "no certificate: set LUNAR_TLS_CERT_B64 and LUNAR_TLS_KEY_B64, or LUNAR_TLS_IN_FRONT=yes if TLS ends in your own proxy"
+  fi
+}
+
+# The names of a dstack CVM, its onion keys and its own CA.
+dstack_endpoints() {
   case "$DSTACK_APP_ID" in *[!0-9a-f]*) die "DSTACK_APP_ID is not 40 hex digits" ;; esac
   [ "${#DSTACK_APP_ID}" -eq 40 ] || die "DSTACK_APP_ID is not 40 hex digits"
   case "$DSTACK_GATEWAY_DOMAIN" in *[!a-z0-9.-]* | [.-]* | *[.-]) die "bad DSTACK_GATEWAY_DOMAIN" ;; esac
-  # Non-root services read /config; its files are public.
-  chmod 755 "$CONFIG"
-
   onion_keys
   # The "s" after the port asks Phala's gateway for TLS passthrough: TLS ends
   # in the edge, inside this CVM. Without it TLS would end in the gateway.
@@ -166,6 +220,18 @@ init() {
     *) die "LUNAR_ENDPOINTS is '$LUNAR_ENDPOINTS', want tls or onion" ;;
   esac
   certs "DNS:$(tls 18711),DNS:$(tls 18712),DNS:$(tls 18713),DNS:$(tls 18714),DNS:$(onion_host rpc),DNS:$(onion_host server),DNS:$(onion_host keyd)"
+}
+
+init() {
+  need="DSTACK_APP_ID DSTACK_GATEWAY_DOMAIN"
+  [ "${LUNAR_ENDPOINTS:-}" != plain ] || need=
+  for v in $need LUNAR_ENDPOINTS LUNAR_MANIFEST_B64 LUNAR_TRUSTED_B64 KEYD_CONFIG; do
+    eval "value=\${$v:-}"
+    [ -n "$value" ] || die "missing environment variable $v"
+  done
+  # Non-root services read /config; its files are public.
+  chmod 755 "$CONFIG"
+  if [ "$LUNAR_ENDPOINTS" = plain ]; then plain_endpoints; else dstack_endpoints; fi
 
   printf '%s' "$LUNAR_MANIFEST_B64" | base64 -d > "$TMP/manifest.json" || die "LUNAR_MANIFEST_B64 is not base64"
   printf '%s' "$LUNAR_TRUSTED_B64" | base64 -d > "$TMP/trusted.json" || die "LUNAR_TRUSTED_B64 is not base64"
@@ -174,6 +240,17 @@ init() {
     and ([.chain_id, .deploy_block, .request_charge_cap, .native_price_feed_decimals, .native_price_max_age_seconds]
       | all(type == "number" and . == floor and . >= 0))' "$TMP/manifest.json" >/dev/null \
     || die "LUNAR_MANIFEST_B64 is not a deployed custom manifest in direct key mode"
+  # The images hold the development proof setup, whose keys one party made:
+  # whoever kept its secret can forge proofs and take deposits (docs/TRUST.md).
+  # Nothing checks the chain on the dstack path: the manifest is the operator's
+  # value there too, and only its runbook keeps it on Sepolia
+  # (deploy/phala/vault.sh makes no other manifest). The rule is limited to
+  # plain mode so that the Phala start-up is unchanged.
+  if [ "$LUNAR_ENDPOINTS" = plain ]; then
+    jq -e '(.proof_setup.setup_id | type == "string" and . != "" and . != "dev") or .chain_id == 11155111' \
+      "$TMP/manifest.json" >/dev/null \
+      || die "the manifest names chain $(jq -r .chain_id "$TMP/manifest.json") with the development proof setup (proof_setup.setup_id dev or absent): only Sepolia, chain 11155111, is served with that setup"
+  fi
   jq -e --slurpfile m "$TMP/manifest.json" '.trusted_deployment as $t | $m[0] as $m
     | $t.chain_id == $m.chain_id and $t.deployment_id == $m.deployment_id and $t.deploy_block == $m.deploy_block
     and ($t.contract_address | ascii_downcase) == ($m.contract_address | ascii_downcase)' "$TMP/trusted.json" >/dev/null \
@@ -197,14 +274,20 @@ init() {
 
   printf '%s' "$KEYD_CONFIG" | jq . > "$TMP/keyd.json" || die "KEYD_CONFIG is not JSON"
   put 644 "$CONFIG/keyd.json" < "$TMP/keyd.json"
-  put 644 "$CONFIG/onion-keyd.pub" < "$ONION/hs-keyd/hs_ed25519_public_key"
-  printf 'rpc %s\nserver %s\nkeyd %s\n' "$(onion_host rpc)" "$(onion_host server)" "$(onion_host keyd)" \
-    | put 644 "$CONFIG/onion-hosts"
+  if [ "$LUNAR_ENDPOINTS" != plain ]; then
+    put 644 "$CONFIG/onion-keyd.pub" < "$ONION/hs-keyd/hs_ed25519_public_key"
+    printf 'rpc %s\nserver %s\nkeyd %s\n' "$(onion_host rpc)" "$(onion_host server)" "$(onion_host keyd)" \
+      | put 644 "$CONFIG/onion-hosts"
+  fi
 
   log "ready ($LUNAR_ENDPOINTS endpoints)"
   log "manifest sha256 $(sha256sum < "$CONFIG/lunar.json" | cut -d' ' -f1)"
   log "manifest url    https://$server/config.json"
-  sed 's/^/[sidecar] onion /' "$CONFIG/onion-hosts"
+  if [ "$LUNAR_ENDPOINTS" = plain ]; then
+    log "no confidential VM and no attestation: the operator can read prompts"
+  else
+    sed 's/^/[sidecar] onion /' "$CONFIG/onion-hosts"
+  fi
 }
 
 onion() {

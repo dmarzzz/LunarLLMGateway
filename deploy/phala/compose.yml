@@ -1,3 +1,11 @@
+#plain # Rendered with render.sh --plain (docs/PLAIN.md). This gateway runs without a
+#plain # confidential VM: the operator can read prompts. What it hides is which
+#plain # deposit paid. There is no attestation, no measured text and no encrypted
+#plain # environment here: where a comment below speaks of the CVM, a quote or a
+#plain # measurement, it describes the Phala render of the same template. In the
+#plain # template, the lines that only this render has and the blocks that only
+#plain # the Phala render has are marked; render.sh explains the marks.
+#plain
 # LunarLLMGateway in one Phala CVM: the operator stack of scripts/stack-up.sh
 # plus the onion of scripts/onion-up.sh, as containers. docs/PHALA.md is the
 # runbook and has the table of which local process became which service.
@@ -57,6 +65,7 @@ services:
     command: ["init"]
     restart: "no"
     environment:
+      # >>> dstack
       # tls: https://<app-id>-<port>s.<gateway>, TLS passthrough (the s).
       # onion: the three onion services. Wallets pin the manifest's bytes, so
       # choose before the first deposit.
@@ -64,8 +73,20 @@ services:
       # Set by Phala's default pre-launch script.
       DSTACK_APP_ID: ${DSTACK_APP_ID}
       DSTACK_GATEWAY_DOMAIN: ${DSTACK_GATEWAY_DOMAIN}
+      # <<< dstack
+      #plain # The operator's own names and certificate (deploy/phala/env.plain.example).
+      #plain LUNAR_ENDPOINTS: plain
+      #plain LUNAR_HOST_RPC: ${LUNAR_HOST_RPC}
+      #plain LUNAR_HOST_SERVER: ${LUNAR_HOST_SERVER}
+      #plain LUNAR_HOST_KEYD: ${LUNAR_HOST_KEYD}
+      #plain LUNAR_TLS_CERT_B64: ${LUNAR_TLS_CERT_B64:-}
+      #plain LUNAR_TLS_KEY_B64: ${LUNAR_TLS_KEY_B64:-}
+      #plain LUNAR_TLS_IN_FRONT: ${LUNAR_TLS_IN_FRONT:-}
+      #plain # keyd's config, with the operator's model server as the upstream.
+      #plain KEYD_CONFIG: ${KEYD_CONFIG}
       LUNAR_MANIFEST_B64: ${LUNAR_MANIFEST_B64}
       LUNAR_TRUSTED_B64: ${LUNAR_TRUSTED_B64}
+      # >>> dstack
       # deploy/local/keyd.json, with vLLM as the upstream.
       KEYD_CONFIG: |
         {
@@ -79,6 +100,7 @@ services:
           "tiers": {"gpt-oss-120b": 1},
           "models_public": true
         }
+      # <<< dstack
     volumes:
       - config:/config
       - pki:/pki
@@ -316,6 +338,8 @@ services:
     networks: [backend, models]
     environment:
       KEYD_MANAGEMENT_KEY: ${KEYD_MANAGEMENT_KEY}
+      #plain # Sent upstream as the bearer key when keyd's config names it in upstream_key_env.
+      #plain KEYD_UPSTREAM_KEY: ${KEYD_UPSTREAM_KEY:-}
     volumes:
       - config:/config:ro
       - keyd:/data
@@ -361,6 +385,7 @@ services:
       retries: 3
       start_period: 120s
 
+  # >>> dstack
   # Quotes from the CVM's guest agent over sha256(manifest, endpoint key,
   # nonce). The endpoint key is the edge's TLS key, or keyd's onion key.
   attest:
@@ -389,6 +414,7 @@ services:
       retries: 3
       start_period: 30s
 
+  # <<< dstack
   # TLS ends here, inside the CVM, with a key made there. The only published
   # ports. Reached without the s suffix, Phala's gateway speaks plain
   # http to them and gets an error, so no request can skip the passthrough.
@@ -404,7 +430,11 @@ services:
       - --serverd=serverd:18720
       - --indexer=indexer:18721
       - --keyd=keyd:18722
+      # >>> dstack
       - --attest=attest:18723
+      # <<< dstack
+      #plain # No attest service: /attestation answers 404 and says so.
+      #plain - --attest=none
       - --rpc-listen=0.0.0.0:18711
       - --server-listen=0.0.0.0:18712
       - --indexer-listen=0.0.0.0:18713
@@ -427,14 +457,17 @@ services:
         condition: service_started
       serverd:
         condition: service_started
+      # >>> dstack
       attest:
         condition: service_started
+      # <<< dstack
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "--no-check-certificate", "https://127.0.0.1:18712/config.json"]
       interval: 30s
       timeout: 6s
       retries: 3
 
+  # >>> dstack
   # Tor: the edge's rpc, server and keyd listeners as three onion services.
   # The keys are made inside the CVM and stay on its encrypted disk.
   onion:
@@ -455,6 +488,7 @@ services:
       retries: 3
       start_period: 300s
 
+  # <<< dstack
 networks:
   backend:
     driver: bridge
