@@ -12,7 +12,8 @@
 //	keyd     (issuer_url, inference base) /v1/models, /v1/chat/completions,
 //	                                     /chat/model-tickets,
 //	                                     /chat/pinned-models, /healthz -> keyd
-//	                                     /attestation          -> attest
+//	                                     /attestation          -> attest, or with
+//	                                     --attest=none the fixed 404 of noAttestation
 //
 // Everything else is 404 (serverd's /metrics and /v1/dashboard/* included).
 // There is no access log; errors are logged as fixed text without URLs,
@@ -51,6 +52,14 @@ const (
 
 var roles = []string{roleRPC, roleServer, roleIndexer, roleKeyd}
 
+// noAttest is the --attest value of a deployment outside a confidential VM
+// (docs/PLAIN.md). /attestation then answers 404 with noAttestation and no
+// field of an evidence document, so lunar-verify fails and prints the reason.
+const (
+	noAttest      = "none"
+	noAttestation = "no attestation in this deployment: it does not run in a confidential VM and the operator can read prompts"
+)
+
 // config holds the backends and static content the routes use. Backend
 // values are base URLs (http://127.0.0.1:port).
 type config struct {
@@ -88,7 +97,7 @@ func run(args []string) error {
 	fs.StringVar(&cfg.serverd, "serverd", "127.0.0.1:18720", "zkapi serverd backend host:port")
 	fs.StringVar(&cfg.indexer, "indexer", "127.0.0.1:18721", "zkapi indexer backend host:port")
 	fs.StringVar(&cfg.keyd, "keyd", "127.0.0.1:18722", "keyd backend host:port")
-	fs.StringVar(&cfg.attest, "attest", "127.0.0.1:18723", "attest backend host:port")
+	fs.StringVar(&cfg.attest, "attest", "127.0.0.1:18723", "attest backend host:port, or none: /attestation answers 404 and says that there is no attestation")
 	listens := map[string]*string{
 		roleRPC:     fs.String("rpc-listen", "127.0.0.1:18711", "TLS listen address of the RPC origin"),
 		roleServer:  fs.String("server-listen", "127.0.0.1:18712", "TLS listen address of the protocol server origin"),
@@ -263,9 +272,13 @@ func newMux(role string, cfg *config) (http.Handler, error) {
 		if err != nil {
 			return nil, err
 		}
-		attest, err := newProxy(role, cfg.attest, cfg.errorLog)
-		if err != nil {
-			return nil, err
+		attest := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			writeError(w, http.StatusNotFound, noAttestation)
+		}))
+		if cfg.attest != noAttest {
+			if attest, err = newProxy(role, cfg.attest, cfg.errorLog); err != nil {
+				return nil, err
+			}
 		}
 		for _, p := range []string{"/v1/models", "/v1/chat/completions",
 			"/chat/model-tickets", "/chat/pinned-models", "/healthz"} {
