@@ -44,10 +44,14 @@ package keyd
 //	  direct         0.053  (0.053 to 0.054)
 //	  keyd-free      0.121  (0.119 to 0.130)
 //	  keyd-charged  14.1    (11.2 to 15.3)
-//	streaming       first chunk   "data: [DONE]"   whole exchange
-//	  direct         0.058         0.067            0.071  (0.068 to 0.073)
-//	  keyd-free      0.128         0.153            0.168  (0.164 to 0.170)
-//	  keyd-charged   0.32          0.38            13.8    (13.5 to 14.1)
+//	streaming       first chunk    "data: [DONE]"   whole exchange
+//	  direct         0.058          0.067            0.071  (0.068 to 0.073)
+//	  keyd-free      0.128          0.153            0.168  (0.164 to 0.170)
+//	  keyd-charged   0.32 to 1.21   0.37 to 1.29    13.8    (13.5 to 14.1)
+//
+// The first chunk and "data: [DONE]" of keyd-charged are not stable from run
+// to run, so they are given as the lowest and highest of ten runs and not as
+// a median (see the last point below).
 //
 //	charged requests per second, 80 clients
 //	  10 live keys     (keys.json 2.8 KB)   75  (74 to 76)
@@ -70,12 +74,16 @@ package keyd
 //     3 KB file and about 15 ms with a 278 KB file, so most of it is the fixed
 //     cost of the two syncs and the rename, not the size of the file.
 //   - A request that is charged nothing does not write the file (keyd-free).
-//   - The first chunk of a charged stream reads 0.32 ms against 0.128 ms for
-//     keyd-free, though keyd does the same work before the first chunk in
-//     both. The charged requests start about 14 ms apart. In a one-off check
-//     that is not in this file, with a 12 ms sleep between requests, a direct
-//     call to the fake upstream took 0.3 to 0.7 ms to its first chunk and
-//     keyd-free took 0.4 ms, so the pause between requests accounts for it.
+//   - The first chunk of a charged stream is not a stable figure. It was
+//     0.32 to 0.33 ms in the five runs of the table and 0.37 to 1.21 ms in
+//     five more runs of the stream=true cases alone (-bench
+//     'ChatLatency/stream=true') about fifteen minutes later. Over the same
+//     ten runs direct was 0.055 to 0.065 ms and keyd-free 0.124 to 0.164 ms.
+//     keyd runs the same code before the first chunk whether or not the
+//     request is charged: the key file is written in settle, after the
+//     stream has ended. Charged requests start 10 to 14 ms apart and the
+//     others start back to back, so that pause is the likely cause, but no
+//     benchmark in this file isolates it.
 //
 // A laptop number is a rough guide. On macOS os.File.Sync asks the drive to
 // flush its cache (F_FULLFSYNC, in Go's internal/poll/fd_fsync_darwin.go);

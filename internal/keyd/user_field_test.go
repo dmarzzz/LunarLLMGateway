@@ -6,8 +6,8 @@ import (
 	"testing"
 )
 
-// TestProxyDropsUserField: "user" is a value the client chooses, so it would
-// work as an identifier in the model server's logs and in any router that
+// TestProxyDropsUserField: "user" is a value the client chooses. Forwarded,
+// it would reach the model server, which may log it, and any router that
 // keys on it. keyd drops it; the request itself still goes through.
 func TestProxyDropsUserField(t *testing.T) {
 	h := newHarness(t, nil)

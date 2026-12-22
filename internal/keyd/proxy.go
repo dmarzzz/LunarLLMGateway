@@ -22,7 +22,7 @@ const (
 // dropped: an upstream may give a field keyd does not know a meaning that
 // costs more than was reserved (best_of, models, plugins, chat_template...).
 // "user" is left out on purpose: it is an identifier the client chooses, and
-// it would reach the model server and its logs.
+// forwarded it would reach the model server, which may log it or route on it.
 var chatFields = fieldSet(
 	// Read, checked or rewritten by parseChatRequest.
 	"model", "stream", "stream_options", "max_tokens", "max_completion_tokens", "n",
