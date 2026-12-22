@@ -20,7 +20,12 @@
 #   challenger status  /livez, /status             third_party/zkapi/crates/zkapi-serverd/src/challenge_status.rs
 # What a pass does not show: a 404 only says that this path gave no answer at
 # this name today. It cannot tell the edge's refusal from a backend that has no
-# such route, and it says nothing about ports other than the URL's.
+# such route, or from one that has the route and no such record: the indexer
+# itself answers 404 to /v1/notes/0/deposit until note 0 is deposited
+# (handle_note_deposit in its http.rs), so before the first deposit that one
+# request passes against an exposed indexer. Its /metrics and
+# /v1/escapes/pending requests do not depend on a record. A pass also says
+# nothing about ports other than the URL's.
 set -euo pipefail
 
 usage() { echo "usage: check-public.sh ORIGIN..." >&2; exit 2; }

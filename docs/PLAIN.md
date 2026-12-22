@@ -21,9 +21,9 @@ operator of the local prototype: you control the machine.
 
 | claim | what still leaks, or who loses |
 |---|---|
-| The payment proof does not name the deposit, so a request does not say which deposit paid for it. | The amount spent and the timing can still connect them, and so can a small number of users (TRUST.md, "Who sees what"). The client's IP address can too: on a direct connection your `rpc`, `server` and `keyd` names all see it, and the `rpc` name relays the wallet's chain calls, `eth_sendRawTransaction` among them (`cmd/edge/rpc.go`). Reaching these names through Tor has not been tried. |
+| The payment proof does not name the deposit, so a request does not say which deposit paid for it. | The amount spent and the timing can still connect them, and so can a small number of users (TRUST.md, "Who sees what"). The client's IP address does, on a direct connection: your `rpc`, `server` and `keyd` names all see it, and the wallet sends its deposit transaction to the manifest's `rpc_url` (`third_party/zkapi/zkapi-clientd/internal/zkapi/address_funding.go`, `broadcastAddress`), which is your `rpc` name (the edge relays `eth_sendRawTransaction`, `cmd/edge/rpc.go`). So you receive both the deposit and the requests from the user's own address, and the claim holds only for a user who also hides that address. Reaching these names through Tor has not been tried. |
 | Nothing hides prompts. | You can read every prompt and answer. So can the model server behind `upstream_base`, and so can a proxy of yours that ends TLS in front. |
-| There is no attestation. | `/attestation` answers 404 with a fixed text (`cmd/edge/main.go`, `noAttestation`). `lunar-verify` prints `FAIL fetch attestation: HTTP 404` with that text and `RESULT: FAILED`, and exits 1, whatever pins it is given (`cmd/lunar-verify/noattest_test.go`). A user has only your word and your TLS certificate for what runs here. |
+| There is no attestation. | `/attestation` answers 404 with a fixed text (`cmd/edge/main.go`, `noAttestation`). `lunar-verify` prints `FAIL fetch attestation: HTTP 404` with that text and `RESULT: FAILED`, and exits 1, whatever pins it is given: the fetch fails before a pin is compared (`cmd/lunar-verify/main.go`, `fetchEvidence`). `cmd/lunar-verify/noattest_test.go` holds this for four sets of flags. A user has only your word and your TLS certificate for what runs here. |
 | Encrypted chat (`lunar-v1:`) is not offered. | Its key is only worth pinning when a quote binds it, and the edge does not forward `/v1/lunar-key`. |
 | Deposits are test money. | The images hold the development proof setup. Whoever kept its secret can forge proofs and withdraw other people's deposits (TRUST.md, "What users trust"). `init` therefore refuses a manifest of any chain but Sepolia (11155111) while `proof_setup.setup_id` is `dev` or absent (`deploy/docker/sidecar.sh`). This stops a mistake, not an operator who edits the script. |
 | Users pay in Sepolia ETH. | You pay your model server for every request that keyd forwards, and deposits are open to anyone, so a paid upstream is given away for test money. |
@@ -115,8 +115,11 @@ None of the `docker compose` commands below was run.
    from your proxy. The edge's own list is the top of `cmd/edge/main.go`. A
    proxy that routes around the edge has to repeat that list, and this check
    tests that for the paths it knows. It cannot tell the edge's 404 from a
-   backend that has no such route. Run it again after every change to the
-   proxy.
+   backend that has no such route, or from one that has the route and no such
+   record: the indexer itself answers 404 to `/v1/notes/0/deposit` until note 0
+   is deposited, so before the first deposit that one request passes against an
+   exposed indexer. The `/metrics` and `/v1/escapes/pending` requests do not
+   depend on a record. Run it again after every change to the proxy.
 7. Give users the URL of `/config.json`, and the chain id and vault address to
    compare with it. The client steps of [USING.md](USING.md) were not tried
    against this mode. What differs by design: there is no private CA to fetch,

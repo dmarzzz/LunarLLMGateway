@@ -242,8 +242,10 @@ init() {
     || die "LUNAR_MANIFEST_B64 is not a deployed custom manifest in direct key mode"
   # The images hold the development proof setup, whose keys one party made:
   # whoever kept its secret can forge proofs and take deposits (docs/TRUST.md).
-  # The dstack path only ever gets vault.sh's Sepolia manifest; here the chain
-  # is the operator's choice, so a chain with real money is refused.
+  # Nothing checks the chain on the dstack path: the manifest is the operator's
+  # value there too, and only its runbook keeps it on Sepolia
+  # (deploy/phala/vault.sh makes no other manifest). The rule is limited to
+  # plain mode so that the Phala start-up is unchanged.
   if [ "$LUNAR_ENDPOINTS" = plain ]; then
     jq -e '(.proof_setup.setup_id | type == "string" and . != "" and . != "dev") or .chain_id == 11155111' \
       "$TMP/manifest.json" >/dev/null \
