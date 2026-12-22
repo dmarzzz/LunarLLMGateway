@@ -202,7 +202,7 @@ jq -e '.rpc_url == "https://rpc.gw.example" and .protocol_server_url == "https:/
   and .privacy_mode.issuer_url == "https://keyd.gw.example"
   and .privacy_mode.openrouter_inference_base == "https://keyd.gw.example/v1"' "$T/v/config/lunar.json" >/dev/null \
   || die "plain manifest"
-[ -z "$(ls "$T/v/onion")" ] && [ ! -e "$T/v/config/onion-hosts" ] || die "plain init made onion keys"
+if [ -n "$(ls "$T/v/onion")" ] || [ -e "$T/v/config/onion-hosts" ]; then die "plain init made onion keys"; fi
 grep -q 'no attestation: the operator can read prompts' "$T/out" || die "plain init does not say what it lacks"
 openssl verify -CAfile "$T/v/pki/ca.crt" "$T/v/tls/leaf.crt" >/dev/null 2>&1 || die "plain init, TLS in front: the leaf"
 for name in rpc server keyd; do
