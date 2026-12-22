@@ -168,7 +168,7 @@ compose file inside one VM (`deploy/phala/compose.yml`).
 | Client's IP address | Phala's gateway, on the direct TLS route, on every connection: chain relay, key purchase and chat. Over Tor it sees a Tor exit (tested on the H200 on 2026-12-21; some Tor requests timed out, the deposit was made without Tor, and the H200's own onion services are not in its manifest yet). | Not attested. Phala's gateway is outside the VM. |
 | Time and size of each request | Phala's gateway and anyone else on the network path, from the encrypted traffic. Inside the VM, `keyd` writes the exact request and response bytes of every request (`internal/keyd/logging.go:28-39`). | The row below says who can read that line. |
 | Model and cost of each request | The same `keyd` line. The model name travels inside TLS. The list of models is public (`/v1/models`), and this deployment serves one. | The line stays in the VM while `public_logs` is `false` in the published app-compose file, whose hash `lunar-verify` pins ([PHALA.md](PHALA.md#publish-the-releases-identity-operator)). A later deployment under the same app id with public logs on would show anyone up to 30 MB of earlier lines per container ([PHALA.md](PHALA.md#container-logs-never-in-production)). Count time, model, size, cost and the key grouping as visible to the operator. |
-| Linked requests | Requests on one key, by [the rules above](#which-requests-are-linked-and-for-how-long). The link is in `keyd`'s log line and in `serverd`'s ledger, both inside the VM. | The reuse window is the client's own setting. The 300 seconds are in the measured compose (`deploy/phala/compose.yml:43`). |
+| Linked requests | Requests on one key, by [the rules above](#which-requests-are-linked-and-for-how-long). The link is in `keyd`'s log line, inside the VM. `serverd`'s ledger, also inside the VM, holds each key's hash, its issue and expiry times and its total usage, not the requests made on it (`third_party/zkapi/crates/zkapi-serverd/src/nullifier_store.rs:662-687`). | The reuse window is the client's own setting. The 300 seconds are in the measured compose (`deploy/phala/compose.yml:43`). |
 | Chain | [As above](#what-the-chain-shows). The wallet's chain calls go to `edge` inside the VM and from there to a public RPC that the operator chose (`PUBLIC_RPC_URL`, `deploy/phala/compose.yml:88-96`). That RPC sees the funded address's balance queries and the signed deposit, coming from the VM's address and not the client's. | The RPC's address is an encrypted environment value and is not measured ([PHALA.md](PHALA.md#what-a-user-has-to-trust)). If the operator runs that RPC, the operator sees those calls. |
 
 Two more facts belong to this shape.
@@ -280,9 +280,12 @@ Everything lost in the previous shape is lost here too, and three things change.
   after the answer can be overdrawn. `serverd` then charges the user no more
   than the key's budget, and the operator carries the rest
   (`third_party/zkapi/crates/zkapi-serverd/src/native_billing.rs:266-288`,
-  `processor_v2.rs:3316-3329`). If the usage cannot be read for 14,400 seconds,
-  the user is charged the key's whole budget (`processor_v2.rs:3053-3074`,
-  `deploy/local/stack.env:23`).
+  `processor_v2.rs:3316-3329`). If the usage still cannot be read at the key's
+  settlement deadline, the user is charged the key's whole budget
+  (`processor_v2.rs:3053-3074`). The deadline is the key's expiry, plus 5
+  seconds of grace, plus 14,400 seconds: 14,705 seconds after issue with the
+  reference settings (`processor_v2.rs:1054-1059`,
+  `deploy/local/stack.env:21-23`).
 - **That system's per-request log applies.** Whatever it records for a key and a
   request, which may include prompts, client addresses and token counts, it
   records for these keys. We have not inventoried this for any specific product.
@@ -309,9 +312,16 @@ report data, the TCB status, the OS image and the compose hash
 (`internal/attest/verify.go:106-147,249-354`). None of them reads where `keyd`
 forwards. On success it prints "Checked the CPU quote, deployment pins and
 endpoint binding. GPU attestation and model weights are unchecked."
-(`cmd/lunar-verify/main.go:311`). The only way to tell today is to read
-`upstream_base` in the published compose text yourself and check that it names a
-service of that compose. The rc5 chat key does not help either: `keyd` opens the
+(`cmd/lunar-verify/main.go:311`). The only way to tell today is to read the
+published compose text yourself, and `upstream_base` alone does not settle it.
+It must name a service of that compose, and that service's own definition must
+be the model server: read its image and its command, as for `vllm` in the
+reference compose (`deploy/phala/compose.yml:269-288`). A service of the compose
+can itself relay to an address outside the VM. The reference compose has one:
+`rpc` is nginx forwarding to `PUBLIC_RPC_URL`
+(`deploy/phala/compose.yml:92-140`), and an operator can give a relay any name,
+`vllm` included. What is inside that service's image is not checked by
+`lunar-verify` either. The rc5 chat key does not help: `keyd` opens the
 envelope and forwards the plain request (`internal/keyd/proxy.go:189-194,227`).
 
 ### The label for a gateway without a confidential VM
@@ -362,10 +372,11 @@ and so a new value, and a chat with more than a minute between turns would get a
 new value at every turn. This is read from the client's code, not measured.
 
 **Who would receive it.** The balancer, every model server the request reaches,
-and their logs. Today only `keyd`'s log line and `serverd`'s ledger hold that
-grouping. The value would not create a new link. It would give the existing link
-to more machines. In the whole box there is nothing outside to hand it to: TLS
-ends inside the VM and one vLLM serves everyone.
+and their logs. Today only `keyd`'s log line holds that grouping. `serverd`'s
+ledger holds each key's hash and total usage, not its requests. The value would
+not create a new link. It would give the existing link to more machines. In the
+whole box there is nothing outside to hand it to: TLS ends inside the VM and one
+vLLM serves everyone.
 
 **Why the reference deployment runs with prefix caching off.** Stickiness only
 pays when the model server caches prefixes, and a prefix cache shared between

@@ -184,10 +184,13 @@ name, limit, expiry and usage so far, never the key itself
   it is lost, or replaced by an older copy that lacks those keys, `keyd` answers
   404 for them and `serverd` cannot read their usage
   (`third_party/zkapi/crates/zkapi-serverd/src/openrouter.rs:170-175,221-226`).
-  After the settlement deadline of 14,400 seconds (`deploy/local/stack.env:23`)
-  `serverd` charges each such key its whole authorized budget, about $1 at tier
-  1, whatever the user spent
+  After the key's settlement deadline `serverd` charges each such key its whole
+  authorized budget, about $1 at tier 1, whatever the user spent
   (`third_party/zkapi/crates/zkapi-serverd/src/processor_v2.rs:2992,3053-3074`).
+  The deadline is the key's expiry, plus 5 seconds of grace, plus 14,400
+  seconds: 14,705 seconds after issue
+  (`third_party/zkapi/crates/zkapi-serverd/src/processor_v2.rs:1054-1059`,
+  `deploy/local/stack.env:21-23`).
   Until then that wallet waits for the settlement before it gets another key
   (`third_party/zkapi/zkapi-clientd/internal/zkapi/client.go:762-796`). An older
   copy that still holds a key reports its older, lower usage, and then you lose
@@ -217,8 +220,9 @@ release ([PHALA.md](PHALA.md#upgrade)).
 - Nothing tells the client the price. `keyd` publishes models and tiers
   (`internal/keyd/policy.go:62-88`). Users read prices in
   [USING.md](USING.md#what-you-can-be-charged), which you change by hand.
-- A restart gives requests in flight 10 seconds. `keyd` stops accepting, waits
-  that long, then closes the remaining connections and exits
+- A restart gives requests in flight at most 10 seconds. `keyd` stops accepting
+  and exits as soon as no request is in flight. If some are still running after
+  10 seconds, it closes their connections and exits
   (`cmd/keyd/main.go:66-86`), and the stop script sends KILL after the same 10
   seconds (`deploy/local/stack.lib.sh:112-119`). A stream that is still running
   then is cut. Its reservation exists in memory only, so it is charged the full
