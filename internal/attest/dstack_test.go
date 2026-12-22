@@ -21,15 +21,29 @@ func composeHash(s string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// fakeDstack serves the guest agent API on a unix socket. tcbAsString selects
-// whether tcb_info is a JSON string (as dstack returns it) or an object.
-func fakeDstack(t *testing.T, tcbAsString bool) (sock string, gotReportData *string) {
+// Keep Unix socket paths short even when macOS gives us a long TMPDIR.
+func serveGuest(t *testing.T, handler http.Handler) string {
 	t.Helper()
-	sock = filepath.Join(t.TempDir(), "d.sock")
+	dir, err := os.MkdirTemp("", "guest-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	sock := filepath.Join(dir, "d.sock")
 	ln, err := net.Listen("unix", sock)
 	if err != nil {
 		t.Fatal(err)
 	}
+	srv := &http.Server{Handler: handler}
+	go srv.Serve(ln)
+	t.Cleanup(func() { srv.Close() })
+	return sock
+}
+
+// fakeDstack serves the guest agent API on a unix socket. tcbAsString selects
+// whether tcb_info is a JSON string (as dstack returns it) or an object.
+func fakeDstack(t *testing.T, tcbAsString bool) (sock string, gotReportData *string) {
+	t.Helper()
 	var got string
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/Attest", func(w http.ResponseWriter, r *http.Request) {
@@ -58,10 +72,7 @@ func fakeDstack(t *testing.T, tcbAsString bool) (sock string, gotReportData *str
 			"app_id": "abcd", "instance_id": "ef01", "compose_hash": composeHash(testAppCompose), "tcb_info": tcbField,
 		})
 	})
-	srv := &http.Server{Handler: mux}
-	go srv.Serve(ln)
-	t.Cleanup(func() { srv.Close() })
-	return sock, &got
+	return serveGuest(t, mux), &got
 }
 
 func dstackEvidence(t *testing.T, d *DstackBackend, b Binding) *Evidence {
@@ -104,22 +115,11 @@ func TestDstackAppComposeFile(t *testing.T) {
 }
 
 func TestDstackBackendErrors(t *testing.T) {
-	mk := func(h http.HandlerFunc) string {
-		sock := filepath.Join(t.TempDir(), "d.sock")
-		ln, err := net.Listen("unix", sock)
-		if err != nil {
-			t.Fatal(err)
-		}
-		srv := &http.Server{Handler: h}
-		go srv.Serve(ln)
-		t.Cleanup(func() { srv.Close() })
-		return sock
-	}
 	cases := map[string]string{
-		"non-2xx": mk(func(w http.ResponseWriter, r *http.Request) { http.Error(w, "no", 500) }),
-		"empty attestation": mk(func(w http.ResponseWriter, r *http.Request) {
+		"non-2xx": serveGuest(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.Error(w, "no", 500) })),
+		"empty attestation": serveGuest(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Write([]byte(`{"attestation":""}`))
-		}),
+		})),
 		"no socket": filepath.Join(t.TempDir(), "missing.sock"),
 	}
 	for name, sock := range cases {

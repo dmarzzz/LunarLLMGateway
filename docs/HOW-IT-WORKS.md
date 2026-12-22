@@ -92,8 +92,11 @@ with an OpenAI-style API should fit here; we have run it with Ollama.
 
 ```sh
 export OB_HOST=your-gpu-box
-scripts/ob 'bash scripts/onion-up.sh'
+scripts/ob --sync 'bash scripts/onion-up.sh'
 ```
+
+`--sync` copies this checkout to the box first; without it `scripts/ob` only runs
+the command there.
 
 [docs/OPERATING.md](OPERATING.md) covers what to hand to users, logs, keys and
 upgrades.
@@ -117,7 +120,7 @@ withdrawing what is left.
 
 - **Use it:** [docs/USING.md](USING.md)
 - **Run it:** [docs/OPERATING.md](OPERATING.md). To check it:
-  `OB_NOSYNC=1 scripts/ob 'bash scripts/stack-status.sh'`
+  `scripts/ob 'bash scripts/stack-status.sh'`
 - **Test it:** `scripts/ob 'bash scripts/check.sh'` runs the Go tests.
   [tests/e2e/README.md](../tests/e2e/README.md) describes the test with a real
   deposit, chat and withdrawal. That one **deletes the chain and every balance

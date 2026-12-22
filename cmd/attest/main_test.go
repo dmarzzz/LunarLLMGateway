@@ -163,3 +163,17 @@ func TestDstackSetup(t *testing.T) {
 		t.Fatalf("missing socket: status %d", rec.Code)
 	}
 }
+
+func TestLunarKeyURL(t *testing.T) {
+	f := newFixture(t)
+	args := []string{"--backend", "dstack", "--manifest", f.manifest, "--tls-cert", f.cert}
+	for _, u := range []string{"", "http://other:18722/v1/lunar-key", "http://keyd:18722/v1/lunar-key?override=1"} {
+		t.Setenv("LUNAR_KEY_URL", u)
+		if _, err := setup(args, &bytes.Buffer{}); err == nil {
+			t.Fatalf("accepted noncanonical key source %q", u)
+		}
+	}
+	t.Setenv("LUNAR_KEY_URL", "http://keyd:18722/v1/lunar-key")
+	_, err := setup(args, &bytes.Buffer{})
+	must(t, err)
+}

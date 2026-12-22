@@ -40,7 +40,6 @@ printf 'arg %s\n' "$@"
 exit "${STUB_STATUS:-0}"
 STUB
 done
-printf '#!/bin/sh\nprintf "arg %%s\\n" "$@"\n' > "$T/bin/python3"
 chmod +x "$T/bin/"*
 
 APP_ID=0123456789abcdef0123456789abcdef01234567
@@ -59,7 +58,7 @@ init() {
   rm -rf "$T/v"
   mkdir -p "$T"/v/{config,pki,tls,onion,tmp}
   env PATH="$T/bin:$PATH" LUNAR_CONFIG_DIR="$T/v/config" LUNAR_PKI_DIR="$T/v/pki" LUNAR_TLS_DIR="$T/v/tls" \
-    LUNAR_ONION_DIR="$T/v/onion" LUNAR_TMP_DIR="$T/v/tmp" LUNAR_ROOTS=/dev/null \
+    LUNAR_ONION_DIR="$T/v/onion" LUNAR_TMP_DIR="$T/v/tmp" \
     DSTACK_APP_ID="$1" DSTACK_GATEWAY_DOMAIN="$2" LUNAR_ENDPOINTS="${4:-tls}" KEYD_CONFIG='{}' \
     LUNAR_MANIFEST_B64="$(printf '%s' "$manifest" | base64 | tr -d '\n')" \
     LUNAR_TRUSTED_B64="$(trusted "$manifest" | base64 | tr -d '\n')" \
@@ -81,7 +80,9 @@ if grep -rnE 'Dockerfile\.go\b' "$ROOT/deploy" "$ROOT/.github" --exclude=test.sh
 nl=$'\n'
 init "$APP_ID" gw.example "$MANIFEST" onion || { cat "$T/out" >&2; die "init, onion endpoints"; }
 grep -Eqx 'KEYD_HOST=a{56}\.onion' "$T/v/config/stack.env" || die "onion KEYD_HOST"
+jq -e '.privacy_mode.verifier_url == .protocol_server_url' "$T/v/config/lunar.json" >/dev/null || die "onion manifest"
 init "$APP_ID" gw-1.example.network || { cat "$T/out" >&2; die "init, tls endpoints"; }
+jq -e '.privacy_mode.verifier_url == .protocol_server_url' "$T/v/config/lunar.json" >/dev/null || die "TLS manifest"
 diff - "$T/v/config/stack.env" <<EOT || die "stack.env"
 CHAIN_ID=11155111
 VAULT=$VAULT
@@ -143,11 +144,10 @@ for service in server challenger indexer; do
   grep -qxF 'arg `echo PWNED$ZKAPI_STATE_SEED >&2`' "$T/out" || die "zkapi-run $service changed the value"
 done
 ok "zkapi-run parses stack.env"
-run good "${SH[@]}" "$ROOT/deploy/docker/sidecar.sh" shim || die "shim"
-grep -qx "arg $APP_ID-18714s.gw-1.example.network" "$T/out" || die "shim arguments"
-run evil "${SH[@]}" "$ROOT/deploy/docker/sidecar.sh" shim || die "shim, hostile stack.env"
-inert shim
-ok "shim parses stack.env"
+run good "${SH[@]}" "$ROOT/deploy/docker/zkapi-run.sh" server || die "server"
+grep -A1 '^arg --openrouter-api-base$' "$T/out" | grep -qxF 'arg http://keyd:18722' || die "private management URL"
+grep -A1 '^arg --openrouter-inference-base$' "$T/out" | grep -qxF "arg https://$APP_ID-18714s.gw-1.example.network/v1" || die "public inference URL"
+ok "private management and public inference"
 
 # The inline commands, as docker compose passes them: $$ is $.
 python3 -c 'import yaml' || die "needs python3 with PyYAML"
@@ -221,15 +221,22 @@ rm -f "$cp_file"*
 ok "challenger keeps one checkpoint per signer account"
 
 # verify-images.sh, on a repository and a gh of the test.
+mkdir -p "$T/repo/deploy/phala" "$T/repo/third_party/zkapi"
+cp "$ROOT"/deploy/phala/{prepare.sh,render.sh,verify-images.sh,compose.yml} "$T/repo/deploy/phala/"
+echo fixture > "$T/repo/third_party/zkapi/Cargo.toml"
 git init -q "$T/repo"
+git -C "$T/repo" add .
 git -C "$T/repo" -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false \
   commit -q --allow-empty -m release
 git -C "$T/repo" -c tag.gpgsign=false tag v1.2.3
 commit=$(git -C "$T/repo" rev-parse HEAD)
-mkdir -p "$T/repo/deploy/phala" "$T/gh"
-cp "$ROOT/deploy/phala/verify-images.sh" "$T/repo/deploy/phala/"
+mkdir -p "$T/gh"
 cat > "$T/gh/gh" <<'STUB'
 #!/bin/sh
+case "$1 $2" in
+  "run list") echo '[{"databaseId":13,"headBranch":"v1.2.3"}]'; exit ;;
+  "run download") [ "$3" = 13 ] && cp -R "$BUNDLE/." "$9/"; exit ;;
+esac
 printf '%s\n' "$*" >> "$GH_LOG"
 case "$3" in *"${GH_REFUSES:-none}"*) exit 1 ;; esac
 image=${3#oci://}
@@ -243,21 +250,41 @@ verify_images() { # verify_images TAG IMAGES_ENV [NAME=VALUE...]
   local tag=$1 images=$2
   shift 2
   : > "$T/gh.log"
-  env PATH="$T/gh:$PATH" GH_LOG="$T/gh.log" "$@" \
+  env PATH="$T/gh:$PATH" LUNAR_REPO=dmarzzz/LunarLLMGateway GH_LOG="$T/gh.log" "$@" \
     bash "$T/repo/deploy/phala/verify-images.sh" "$tag" "$images" > "$T/out" 2>&1
 }
 verify_images v1.2.3 "$T/images.env" || { cat "$T/out" >&2; die "verify-images"; }
-[ "$(wc -l < "$T/gh.log")" = 6 ] || die "verify-images did not check six images"
+[ "$(wc -l < "$T/gh.log")" -eq 6 ] || die "verify-images did not check six images"
 for part in "oci://ghcr.io/dmarzzz/lunar-keyd@$(sed -n 's/^KEYD=//p' "$T/images.env") " \
   "--repo dmarzzz/LunarLLMGateway " "--source-ref refs/tags/v1.2.3 " "--source-digest $commit " \
   "--signer-digest $commit " "--deny-self-hosted-runners " \
   "--signer-workflow dmarzzz/LunarLLMGateway/.github/workflows/images.yml "; do
   grep -qF -- "$part" "$T/gh.log" || die "verify-images does not pass $part"
 done
+verify_images v1.2.3 "$T/images.env" LUNAR_REPO=MyOrg/Gateway || die "verify fork"
+grep -qF "oci://ghcr.io/myorg/lunar-keyd@" "$T/gh.log" || die "wrong package owner"
+grep -qF -- "--repo MyOrg/Gateway " "$T/gh.log" || die "wrong signer repository"
 if verify_images v1.2.3 "$T/images.env" GH_REFUSES=lunar-edge@; then die "verify-images accepts an image without an attestation"; fi
 if verify_images v1.2.3 "$T/images.env" GH_NAME=ghcr.io/dmarzzz/lunar-edge; then die "verify-images accepts an image under another name"; fi
 grep -v '^EDGE=' "$T/images.env" > "$T/five.env"
 if verify_images v1.2.3 "$T/five.env"; then die "verify-images accepts five images"; fi
+bundle="$T/bundle"
+mkdir -p "$bundle/run/phala"
+cp "$T/images.env" "$bundle/"
+(
+  cd "$T/repo"
+  export LUNAR_REPO=MyOrg/Gateway GH_LOG="$T/gh.log" BUNDLE="$bundle"
+  deploy/phala/render.sh "$bundle/images.env"
+  deploy/phala/render.sh --cpu "$bundle/images.env"
+  grep -q 'ghcr.io/myorg/lunar-keyd@' run/phala/compose.yml || die "wrong fork owner"
+  grep -q '18722/readyz' run/phala/compose.yml || die "missing upstream probe"
+  grep -q '18722/healthz' run/phala/compose.cpu.yml || die "wrong CPU probe"
+  cp run/phala/*.yml "$bundle/run/phala/"
+  PATH="$T/gh:$PATH" deploy/phala/prepare.sh v1.2.3
+  echo '# changed' >> "$bundle/run/phala/compose.yml"
+  if PATH="$T/gh:$PATH" deploy/phala/prepare.sh v1.2.3 > "$T/out" 2>&1; then die "accepted mismatched compose"; fi
+)
+ok "prepare verifies the tagged fork build and rejects a different compose"
 if verify_images v9.9.9 "$T/images.env"; then die "verify-images accepts an unknown tag"; fi
 git -C "$T/repo" -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false \
   commit -q --allow-empty -m later
@@ -414,29 +441,27 @@ else
   echo "skip db-init with the real zkapi (needs run/bin/zkapi, run/deploy/trusted.json and flock)"
 fi
 
-# Public logs show the time and size of every chat. In the runbook, a command may
-# turn them on only for a new CPU CVM, and must not leave the CLI's default (on).
-check_logs() { # check_logs RUNBOOK
+# Phala keeps an earlier SSH service on updates and enables public logs by default.
+check_deploy() {
   awk '
     /^ *```/ { code = !code; next }
     !code { next }
     { line = line $0; if (sub(/\\$/, " ", line)) next }
     line ~ /^ *phala (deploy|cvms create) / {
       n++
-      off = line ~ / --no-public-logs( |$)/; on = line ~ / --public-logs( |$)/
-      new_cpu = line ~ /compose\.cpu\.yml/ && line !~ / --cvm-id/
-      if (on == off || (on && !new_cpu)) { print "public logs: " line; bad = 1 }
+      if (line !~ / --no-dev-os( |$)/ || line !~ / --no-public-logs( |$)/ ||
+          line ~ / --(dev|dev-os|public-logs)( |$)/) { print line; bad = 1 }
     }
     { line = "" }
-    END { if (n < 4) { print "only " n + 0 " deploy commands found"; bad = 1 } exit bad }
+    END { exit (n < 4 || bad) }
   ' "$1"
 }
-check_logs "$ROOT/docs/PHALA.md" >&2 || die "docs/PHALA.md would publish the logs of a production CVM"
-for change in 's/ --no-public-logs / --public-logs /' 's/ --no-public-logs / /'; do
-  sed "$change" "$ROOT/docs/PHALA.md" > "$T/runbook.md"
-  ! check_logs "$T/runbook.md" >/dev/null || die "the runbook check misses: $change"
+check_deploy "$ROOT/docs/PHALA.md" >&2 || die "check Phala SSH and log flags"
+for flag in dev-os public-logs; do
+  sed "s/ --no-$flag / --$flag /" "$ROOT/docs/PHALA.md" > "$T/runbook.md"
+  ! check_deploy "$T/runbook.md" >/dev/null || die "missed --$flag"
 done
-ok "the runbook keeps production logs off"
+ok "Phala commands disable SSH and public logs"
 
 # The health checks that stand in for logs, against fake status servers.
 NODE=$(command -v node || true)

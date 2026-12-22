@@ -75,6 +75,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	appCompose := fs.String("app-compose", "", "dstack: the published release's app-compose file, byte for byte (instead of --compose-hash)")
 	osImageHash := fs.String("os-image-hash", "", "dstack: sha256 hex of the dstack OS image the published release runs on; required for VERIFIED")
 	allowTCB := fs.String("allow-tcb-status", "", "dstack: comma-separated platform TCB statuses to accept besides UpToDate, e.g. SWHardeningNeeded")
+	printLunarKey := fs.Bool("print-lunar-key", false, "print only the verified X25519 public key hex to stdout, diagnostics to stderr (requires pinned dstack evidence)")
 	timeout := fs.Duration("timeout", 30*time.Second, "overall timeout")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -82,12 +83,16 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		}
 		return exitUsage
 	}
+	var keyOut io.Writer
+	if *printLunarKey {
+		keyOut, stdout = stdout, stderr
+	}
 	code, err := verify(ctx, stdout, opts{
 		baseURL: *baseURL, endpoint: *endpoint, manifest: *manifest, caFile: *caFile,
 		spkiPin: *spkiPin, onion: *onion, mockPub: *mockPub, verifierURL: *verifierURL,
 		composeHash: *composeHash, appCompose: *appCompose,
 		osImageHash: *osImageHash, allowTCB: *allowTCB,
-		timeout: *timeout, extra: fs.Args(),
+		timeout: *timeout, extra: fs.Args(), keyOut: keyOut,
 	})
 	if err != nil {
 		var ue usageError
@@ -108,6 +113,7 @@ type opts struct {
 	composeHash, appCompose, osImageHash, allowTCB                            string
 	timeout                                                                   time.Duration
 	extra                                                                     []string
+	keyOut                                                                    io.Writer
 }
 
 func verify(ctx context.Context, stdout io.Writer, o opts) (int, error) {
@@ -213,7 +219,7 @@ func verify(ctx context.Context, stdout io.Writer, o opts) (int, error) {
 		// the request, and the TLS key observed on it, to the genuine gateway.
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
-	ev, evTLS, err := fetchEvidence(ctx, client, o.baseURL, vo.ExpectedNonce)
+	ev, evTLS, err := fetchEvidence(ctx, client, o.baseURL, vo.ExpectedNonce, o.keyOut != nil)
 	if err != nil {
 		return 0, err
 	}
@@ -293,6 +299,17 @@ func verify(ctx context.Context, stdout io.Writer, o opts) (int, error) {
 		fmt.Fprintln(stdout, "  The expected key's address is "+onionAddr)
 		code = exitManual
 	case res.Verified:
+		if o.keyOut != nil {
+			if res.Status != attest.StatusVerified || res.LunarPubkey == "" {
+				return 0, errors.New("--print-lunar-key requires verified dstack evidence with a bound Lunar public key")
+			}
+			if _, err := fmt.Fprintln(o.keyOut, res.LunarPubkey); err != nil {
+				return 0, fmt.Errorf("write verified key: %w", err)
+			}
+		}
+		if !isMock {
+			fmt.Fprintln(stdout, "Checked the CPU quote, deployment pins and endpoint binding. GPU attestation and model weights are unchecked.")
+		}
 		fmt.Fprintln(stdout, "RESULT: "+res.Status)
 	default:
 		fmt.Fprintln(stdout, "RESULT: FAILED (not verified)")
@@ -316,8 +333,11 @@ func printBanner(w io.Writer, ev *attest.Evidence) {
 
 // fetchEvidence returns the evidence and the TLS state of the connection it came
 // over (nil for plain HTTP).
-func fetchEvidence(ctx context.Context, client *http.Client, base, nonce string) (*attest.Evidence, *tls.ConnectionState, error) {
+func fetchEvidence(ctx context.Context, client *http.Client, base, nonce string, lunarKey bool) (*attest.Evidence, *tls.ConnectionState, error) {
 	u := strings.TrimRight(base, "/") + "/attestation?nonce=" + url.QueryEscape(nonce)
+	if lunarKey {
+		u += "&lunar_key=1"
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return nil, nil, err

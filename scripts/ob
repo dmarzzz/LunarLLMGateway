@@ -1,20 +1,36 @@
 #!/usr/bin/env bash
-# ob: run a command inside this repo on orbital-one (the stand-in TEE host).
-# Syncs the working tree first (no .git, no build state), then runs
-#   bash -lc "cd ~/LunarLLMGateway && <command>"
-# with Go, Rust, Node 24, Foundry and bun on PATH. Exit code is the remote one.
-#   scripts/ob 'go test ./...'
-#   OB_NOSYNC=1 scripts/ob 'tail -n 50 run/logs/keyd.log'
+# Execute on the Linux box. Only --sync replaces its source tree.
+#   export OB_HOST=your-gpu-box
+#   scripts/ob --sync 'bash scripts/onion-up.sh'
+#   scripts/ob 'tail -n 50 run/logs/keyd.log'
 set -euo pipefail
 here="$(cd "$(dirname "$0")/.." && pwd)"
-host="${OB_HOST:-orbital-one}"
+host="${OB_HOST:?set OB_HOST to the target SSH host}"
 dest="${OB_DEST:-LunarLLMGateway}"
-if [ -z "${OB_NOSYNC:-}" ]; then
-  rsync -a --delete \
-    --exclude .git --exclude 'build/node_modules' --exclude 'build/smithers.db*' \
-    --exclude 'build/.smithers/' --exclude 'build/*.log' \
-    --exclude 'run/' --exclude 'third_party/zkapi/target' --exclude 'third_party/zkapi/node_modules' \
+sync=0
+if [ "${1:-}" = --sync ]; then sync=1; shift; fi
+[ -n "$*" ] || { echo "usage: scripts/ob [--sync] 'command'" >&2; exit 2; }
+[[ "$dest" =~ ^[a-zA-Z0-9_-][a-zA-Z0-9_.-]*(/[a-zA-Z0-9_-][a-zA-Z0-9_.-]*)*$ ]] \
+  || { echo "OB_DEST must be a directory under the remote home" >&2; exit 2; }
+
+if [ "$sync" = 1 ]; then
+  fork=$here/third_party/zkapi
+  [ -s "$fork/Cargo.toml" ] && [ -e "$fork/.git" ] \
+    || { echo "missing fork; run git submodule update --init third_party/zkapi" >&2; exit 1; }
+  rev=$(git -C "$fork" rev-parse --verify HEAD)
+
+  # The upstream acceptance suite reads HEAD and git status. Set a detached
+  # baseline for the copy before syncing, without moving a branch on the box.
+  # shellcheck disable=SC2029 # validated local destination and revision
+  ssh "$host" "mkdir -p ~/$dest/third_party/zkapi && cd ~/$dest/third_party/zkapi && bash -se -- $rev" <<'REMOTE'
+[ -d .git ] || git init -q
+git cat-file -e "$1^{commit}" 2>/dev/null || git fetch -q --depth 1 https://github.com/dmarzzz/zkapi.git "$1"
+git update-ref --no-deref HEAD "$1"
+git read-tree "$1"
+REMOTE
+  rsync -a --delete --exclude .git --exclude .claude/ --exclude run/ \
+    --exclude third_party/zkapi/target --exclude third_party/zkapi/.zkapi --exclude node_modules/ \
     "$here/" "$host:$dest/"
 fi
-cmd="$*"
-exec ssh -o ServerAliveInterval=30 "$host" "export PATH=\$HOME/.local/opt/node24/bin:\$HOME/.foundry/bin:\$HOME/.cargo/bin:/usr/local/go/bin:\$HOME/.bun/bin:\$HOME/go/bin:\$PATH; cd ~/$dest && bash -lc $(printf '%q' "$cmd")"
+
+exec ssh -o ServerAliveInterval=30 "$host" "export PATH=\$HOME/.local/opt/node24/bin:\$HOME/.foundry/bin:\$HOME/.cargo/bin:/usr/local/go/bin:\$HOME/go/bin:\$PATH; cd ~/$dest && bash -lc $(printf '%q' "$*")"

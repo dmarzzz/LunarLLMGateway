@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# stack-up.sh: the operator stack on orbital-one, as user processes behind the
+# stack-up.sh: the operator stack on Linux, as user processes behind the
 # TLS edge, on the chain scripts/chain-up.sh deployed. In the upstream order
 # (third_party/zkapi/docs/deployment.md "Runtime", docker/aws/compose.yml),
 # each waiting for the previous one's readiness:
@@ -11,7 +11,7 @@
 # Idempotent: a running component of ours with the same command, binary and
 # inputs that is healthy is reused; anything else of ours is restarted. A port
 # held by a process that is not ours is an error, never a kill.
-# Runs on orbital-one only: scripts/ob 'bash scripts/stack-up.sh'.
+# Run bash scripts/stack-up.sh after chain-up.sh for loopback clients.
 set -euo pipefail
 umask 077
 
@@ -34,18 +34,18 @@ case "${1:-}" in
   -h|--help) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
   *) echo "usage: stack-up.sh" >&2; exit 2 ;;
 esac
-[ "$(uname -s)" = Linux ] || die "runs on orbital-one only (scripts/ob 'bash scripts/stack-up.sh')"
+[ "$(uname -s)" = Linux ] || die "requires Linux"
 
 # Preflight.
 for t in go node npm curl jq cast ss openssl sha256sum setsid; do
   command -v "$t" >/dev/null 2>&1 || die "missing on PATH: $t"
 done
 for b in zkapi zkapi-indexerd zkapi-challenged; do
-  [ -x "$BIN/$b" ] || die "missing $BIN/$b (run scripts/ob 'bash scripts/build-zkapi.sh')"
+  [ -x "$BIN/$b" ] || die "missing $BIN/$b (run bash scripts/build-zkapi.sh)"
 done
 for f in "$DEPLOY/lunar.json" "$DEPLOY/trusted.json" "$DEPLOY/price-feed.addr" \
   "$RUN/zkapi.env" "$SECRETS/zkapi.env" "$CA/ca.crt" "$CA/leaf.crt" "$CA/leaf.key"; do
-  [ -s "$f" ] || die "missing $f (run scripts/ob 'bash scripts/chain-up.sh')"
+  [ -s "$f" ] || die "missing $f (run bash scripts/chain-up.sh)"
 done
 # shellcheck source=/dev/null
 source "$RUN/zkapi.env" # ZKAPI_PROOF_SETUP_DIR (not exported)
@@ -53,7 +53,7 @@ source "$RUN/zkapi.env" # ZKAPI_PROOF_SETUP_DIR (not exported)
 
 chain_hex=$(curl -fsS -m 5 -H 'content-type: application/json' \
   --data '{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]}' "$RPC" 2>/dev/null | jq -r '.result // empty') \
-  || die "anvil does not answer on $RPC (run scripts/ob 'bash scripts/chain-up.sh')"
+  || die "anvil does not answer on $RPC (run bash scripts/chain-up.sh)"
 [ -n "$chain_hex" ] && [ "$((chain_hex))" = "$CHAIN_ID" ] || die "the RPC on $RPC is not chain $CHAIN_ID"
 
 VAULT=$(jq -r '.contract_address // empty' "$DEPLOY/lunar.json")
@@ -66,6 +66,17 @@ PRICE_FEED=$(tr -d '[:space:]' < "$DEPLOY/price-feed.addr")
 
 mkdir -p "$PIDS" "$LOGS" "$ZK" "$RUN/keyd" "$RUN/signer" "$RUN/attest" "$BIN" "$SECRETS"
 chmod 700 "$SECRETS"
+
+# The ledger, cursor and checkpoint belong to exactly one deployment.
+# Only chain-up.sh --fresh can remove them.
+dep_sha=$(sha256sum "$DEPLOY/trusted.json" | cut -d' ' -f1)
+# The writer lock survives an explicit reset and carries no ledger state.
+if compgen -G "$ZK/*" -X "$ZK/server.db.server-writer.lock" >/dev/null; then
+  [ "$(cat "$ZK/deployment.sha" 2>/dev/null)" = "$dep_sha" ] \
+    || die "run/zkapi does not match trusted.json; restore the matching deployment or explicitly reset with chain-up.sh --fresh"
+else
+  printf '%s\n' "$dep_sha" > "$ZK/deployment.sha"
+fi
 
 # Go binaries: built aside and moved in only when they changed, so a running
 # binary is never overwritten in place.
@@ -108,26 +119,17 @@ SIGNER_ADDRESS=$(sed -n 's/^SIGNER_ADDRESS=\(0x[0-9a-fA-F]\{40\}\)$/\1/p' "$SECR
 SIGNER_ADDRESS=${SIGNER_ADDRESS,,}
 cast rpc anvil_setBalance "$SIGNER_ADDRESS" 0x56bc75e2d63100000 --rpc-url "$RPC" >/dev/null # 100 ETH
 
-# Deployment binding: server.db, the indexer cursor and the challenger
-# checkpoint belong to one deployment. After a fresh chain-up they are wiped
-# (and our components stopped) before anything starts.
-dep_sha=$(sha256sum "$DEPLOY/trusted.json" | cut -d' ' -f1)
-if [ "$(cat "$ZK/deployment.sha" 2>/dev/null || true)" != "$dep_sha" ]; then
-  log "new deployment $(jq -r '.trusted_deployment.deployment_id // "?"' "$DEPLOY/trusted.json"); resetting run/zkapi"
-  bash "$ROOT/scripts/stack-down.sh" >/dev/null
-  rm -f "$ZK"/server.db "$ZK"/server.db-* "$ZK"/indexer.cursor* "$ZK"/challenges.json*
-  printf '%s\n' "$dep_sha" > "$ZK/deployment.sha"
-fi
 # The challenger's checkpoint is also bound to its sender: a new signer key
 # (e.g. a replaced signer.env) restarts the challenger from a fresh checkpoint.
 if [ "$(cat "$ZK/challenger.sender" 2>/dev/null || true)" != "$SIGNER_ADDRESS" ]; then
   bash "$ROOT/scripts/stack-down.sh" challenger signer >/dev/null
-  rm -f "$ZK"/challenges.json*
+  if compgen -G "$ZK/challenges.json*" >/dev/null; then
+    mv "$ZK"/challenges.json* "$(mktemp -d "$RUN/old-challenges.XXXXXXXX")/"
+  fi
   printf '%s\n' "$SIGNER_ADDRESS" > "$ZK/challenger.sender"
 fi
 
-# Signer sidecar, run from a copy under run/signer (ob syncs wipe node_modules
-# in third_party).
+# Signer sidecar, run from a copy under run/signer.
 #
 # LOCAL-ONLY SHIM: upstream signer.mjs accepts only chains 1 and 11155111
 # (parseChainId and createSigner). On the local chain 31337 the copy gets a
@@ -304,16 +306,11 @@ start keyd h_keyd "$READY_TIMEOUT" "$SECRETS/keyd.env" - \
   "$BIN/keyd" --config "$ROOT/deploy/local/keyd.json" --listen "127.0.0.1:$KEYD_PORT" \
   --state-dir "$RUN/keyd"
 
-# (6) serverd in direct key mode against keyd. The API base has no /v1:
-# serverd appends /v1/keys itself and hands out {base}/v1 as every lease's
-# inference base, which the client checks against the manifest's
-# openrouter_inference_base (https://127.0.0.1:$KEYD_TLS_PORT/v1). So the base
-# is keyd's TLS origin on the edge (which routes /v1/keys* to keyd), and
-# serverd trusts the local CA through SSL_CERT_FILE (reqwest's native-tls
-# backend reads it through OpenSSL's default verify paths).
-start serverd h_serverd "$READY_TIMEOUT" "$SECRETS/zkapi.env:$SECRETS/serverd.env" "$CA/ca.crt" \
-  env RUST_LOG=info ZKAPI_REQUEST_LIMIT_MAX_USD_MICROS="$ZKAPI_REQUEST_LIMIT_MAX_USD_MICROS" \
-  SSL_CERT_FILE="$CA/ca.crt" \
+# (6) Keep management on loopback. Only the URL in a lease changes for Tor.
+# Let serverd reject an upgrade with outstanding leases from an older issuer.
+start serverd h_serverd "$READY_TIMEOUT" "$SECRETS/zkapi.env:$SECRETS/serverd.env" - \
+  env -u ZKAPI_ALLOW_KEY_SOURCE_SWITCH NO_PROXY=127.0.0.1 no_proxy=127.0.0.1 \
+  RUST_LOG=info ZKAPI_REQUEST_LIMIT_MAX_USD_MICROS="$ZKAPI_REQUEST_LIMIT_MAX_USD_MICROS" \
   "$BIN/zkapi" --protocol-version 2 --chain-id "$CHAIN_ID" --contract-address "$VAULT" \
   --request-charge-cap "$REQUEST_CHARGE_CAP" --proof-setup-dir "$ZKAPI_PROOF_SETUP_DIR" \
   serverd --listen "127.0.0.1:$SERVERD_PORT" --indexer-url "http://127.0.0.1:$INDEXER_PORT" \
@@ -322,7 +319,8 @@ start serverd h_serverd "$READY_TIMEOUT" "$SECRETS/zkapi.env:$SECRETS/serverd.en
   --openrouter-lease-ttl-seconds "$LEASE_TTL" --openrouter-settlement-grace-seconds "$SETTLEMENT_GRACE" \
   --openrouter-settlement-deadline-seconds "$SETTLEMENT_DEADLINE" \
   --deployment "$DEPLOY/trusted.json" --db-path "$ZK/server.db" \
-  --openrouter-api-base "https://127.0.0.1:$KEYD_TLS_PORT"
+  --openrouter-api-base "http://127.0.0.1:$KEYD_PORT" \
+  --openrouter-inference-base "${LUNAR_INFERENCE_BASE:-https://127.0.0.1:$KEYD_TLS_PORT/v1}"
 
 # (7) attest, mock backend, bound to the manifest and the edge's TLS key.
 start attest h_attest "$READY_TIMEOUT" - - \
@@ -336,7 +334,6 @@ start edge h_edge "$READY_TIMEOUT" - "$CA/leaf.key" \
   --anvil "127.0.0.1:$ANVIL_PORT" --serverd "127.0.0.1:$SERVERD_PORT" \
   --indexer "127.0.0.1:$INDEXER_PORT" --keyd "127.0.0.1:$KEYD_PORT" --attest "127.0.0.1:$ATTEST_PORT" \
   --rpc-listen "127.0.0.1:$RPC_TLS_PORT" --server-listen "127.0.0.1:$SERVERD_TLS_PORT" \
-  --indexer-listen "127.0.0.1:$INDEXER_TLS_PORT" --keyd-listen "127.0.0.1:$KEYD_TLS_PORT" \
-  --verifier-listen "127.0.0.1:$VERIFIER_TLS_PORT"
+  --indexer-listen "127.0.0.1:$INDEXER_TLS_PORT" --keyd-listen "127.0.0.1:$KEYD_TLS_PORT"
 
-log "operator stack is up: https://127.0.0.1:{$RPC_TLS_PORT..$VERIFIER_TLS_PORT} (CA run/ca/ca.crt)"
+log "operator stack is up: https://127.0.0.1:{$RPC_TLS_PORT..$KEYD_TLS_PORT} (CA run/ca/ca.crt)"

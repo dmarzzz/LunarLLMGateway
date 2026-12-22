@@ -1,22 +1,7 @@
 #!/usr/bin/env python3
-"""assert_settlement.py: the settlement and balance checks of scripts/e2e.sh.
-
-Polls serverd's database (read-only) until every lease is finalized with a
-charge, and the e2e wallet until it has no pending request and its settled
-session events account for every lease. Then asserts, in exact integer gwei:
-
-  * each lease's charge_applied equals serverd's documented rounding of the
-    usage keyd reported: micro = max(1, ceil(usage_usd * 1e6)) (0 for no
-    usage), gwei = ceil(micro * units_per_eth * 10^decimals / (answer * 1e6))
-    with the lease's own billing quote (pricing.rs usd_to_micro_usd,
-    native_billing.rs charge_units);
-  * usage_usd equals keyd's usage on the same key (snapshot taken before
-    settlement deleted the key);
-  * the total charge is > 0, each charge <= the vault's request charge cap;
-  * the wallet's settled session events sum to the same total, and the
-    private balance dropped by exactly that total (B0 - B1).
-
-Prints one JSON line with the values; exit 1 on any failed assertion.
+"""Check both local test paths against the tier-1 Qwen fixture.
+Compare reply tokens with metered USD, the issued key with the lease budget,
+then each settled charge with the wallet events and balance change.
 """
 
 import argparse
@@ -28,13 +13,13 @@ import time
 import urllib.request
 
 
-def leases(path):
+def leases(path, after):
     db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
     db.row_factory = sqlite3.Row
     try:
         return [dict(r) for r in db.execute(
-            "SELECT key_hash, status, usage_usd, charge_applied, api_request_json "
-            "FROM openrouter_leases ORDER BY issued_at")]
+            "SELECT key_hash, status, usage_usd, spending_limit_usd, charge_applied, api_request_json "
+            "FROM openrouter_leases WHERE rowid > ? ORDER BY rowid", (after,))]
     finally:
         db.close()
 
@@ -55,11 +40,6 @@ def expected_charge(usage_usd, quote):
     return numerator // denominator + (1 if numerator % denominator else 0)
 
 
-def billing_quote(row):
-    request = json.loads(row["api_request_json"])
-    return json.loads(request["payload"])["billing_quote"]
-
-
 def fail(result, reason):
     result["ok"] = False
     result["reason"] = reason
@@ -73,9 +53,11 @@ def main():
     parser.add_argument("--server-db", required=True)
     parser.add_argument("--profile", required=True, help="zkapi-clientd config dir (bridge token)")
     parser.add_argument("--wallet", required=True, help="wallet companion base URL")
-    parser.add_argument("--keyd-usage", required=True, help="JSON {key_hash: usage_usd}")
+    parser.add_argument("--after", type=int, required=True, help="last rowid before the run")
+    parser.add_argument("--keyd-usage", required=True, help="keyd-watch output")
+    parser.add_argument("--replies", nargs="+", required=True, help="successful chat and stream results")
     parser.add_argument("--b0", required=True, type=int, help="private balance before (gwei)")
-    parser.add_argument("--charge-cap", required=True, type=int, help="request charge cap (gwei)")
+    parser.add_argument("--charge-floor", required=True, type=int, help="minimum lease bound (gwei)")
     parser.add_argument("--timeout", type=int, default=480)
     args = parser.parse_args()
 
@@ -85,9 +67,22 @@ def main():
         keyd_usage = json.load(f)
 
     result = {"b0_gwei": args.b0}
+    # Qwen costs $0.05 / $0.10 per million tokens on the test stack.
+    expected_nano = 0
+    for path in args.replies:
+        with open(path) as f:
+            usage = json.load(f).get("usage") or {}
+        counts = [usage.get(name) for name in ("prompt_tokens", "completion_tokens")]
+        if any(type(n) is not int or n <= 0 for n in counts):
+            fail(result, f"{path} has missing or invalid token counts")
+        expected_nano += 50 * counts[0] + 100 * counts[1]
+    metered_nano = sum(round(k["usage"] * 1e9) for k in keyd_usage.values())
+    if metered_nano != expected_nano:
+        fail(result, f"keyd charged {metered_nano} nano-USD for {expected_nano} nano-USD of reported tokens")
+    result["usage_nano_usd"] = metered_nano
     deadline = time.monotonic() + args.timeout
     while True:
-        rows = leases(args.server_db)
+        rows = leases(args.server_db, args.after)
         final = bool(rows) and all(r["status"] == "finalized" and r["charge_applied"] is not None for r in rows)
         total = sum(r["charge_applied"] or 0 for r in rows)
         try:
@@ -112,18 +107,27 @@ def main():
     per_lease = []
     for r in rows:
         h = r["key_hash"]
-        quote = billing_quote(r)
-        want = expected_charge(r["usage_usd"], quote)
-        per_lease.append({"key": h[:12], "usage_usd": r["usage_usd"], "keyd_usage_usd": keyd_usage.get(h),
-                          "charge_gwei": r["charge_applied"], "expected_gwei": want})
         if h not in keyd_usage:
-            fail(result, f"lease {h[:12]} has no keyd usage snapshot")
-        if r["usage_usd"] is None or abs(r["usage_usd"] - keyd_usage[h]) > 1e-12:
-            fail(result, f"lease {h[:12]}: serverd usage {r['usage_usd']} != keyd usage {keyd_usage[h]}")
+            fail(result, "missing keyd snapshot for a lease")
+        request = json.loads(r["api_request_json"])
+        quote = json.loads(request["payload"])["billing_quote"]
+        # Tier 1 authorizes $1, rounded up to whole gwei and back down to micro-USD.
+        bound = max(args.charge_floor, expected_charge(1, quote))
+        scale = int(quote["units_per_eth"]) * 10 ** int(quote["decimals"])
+        limit = (bound * int(quote["answer"]) * 1_000_000 // scale) / 1_000_000
+        if request["public_inputs"]["solvency_bound"] != bound:
+            fail(result, f"lease {h[:12]} should authorize {bound} gwei")
+        if r["spending_limit_usd"] != limit or keyd_usage[h]["limit"] != limit:
+            fail(result, f"lease {h[:12]}: both serverd and keyd must issue a limit of {limit} USD")
+        if r["usage_usd"] is None or abs(r["usage_usd"] - keyd_usage[h]["usage"]) > 1e-12:
+            fail(result, f"lease {h[:12]}: keyd and serverd disagree on usage")
+        want = expected_charge(r["usage_usd"], quote)
+        per_lease.append({"key": h[:12], "usage_usd": r["usage_usd"], "limit_usd": limit,
+                          "bound_gwei": bound, "charge_gwei": r["charge_applied"], "expected_gwei": want})
         if r["charge_applied"] != want:
             fail(result, f"lease {h[:12]}: charge {r['charge_applied']} gwei != rounded usage {want} gwei")
-        if not 0 <= r["charge_applied"] <= args.charge_cap:
-            fail(result, f"lease {h[:12]}: charge {r['charge_applied']} outside [0, {args.charge_cap}]")
+        if not 0 <= r["charge_applied"] <= bound:
+            fail(result, f"lease {h[:12]}: charge {r['charge_applied']} outside [0, {bound}]")
     result["leases"] = per_lease
     if total <= 0:
         fail(result, "no charge was settled")

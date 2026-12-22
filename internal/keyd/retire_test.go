@@ -163,10 +163,10 @@ func TestDeleteMidStream(t *testing.T) {
 	if status, _ := h.mgmt("DELETE", "/v1/keys/"+hash, nil); status != http.StatusOK {
 		t.Fatal(status)
 	}
-	if u, r, _ := h.usageNano(hash); u != h.worstOf(true) || r != 0 {
-		t.Fatalf("usage %d reserved %d", u, r)
-	}
 	assertRetiredStream(t, br)
+	if h.store.Len() != 0 {
+		t.Fatal("deleted stream key retained")
+	}
 }
 
 func TestExpiryMidStream(t *testing.T) {

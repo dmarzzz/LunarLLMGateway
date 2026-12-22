@@ -440,6 +440,52 @@ func TestDstackWithVerifier(t *testing.T) {
 	})
 }
 
+func TestPrintLunarKey(t *testing.T) {
+	e := newEnv(t)
+	pub := strings.Repeat("ab", 32)
+	keyd := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Write([]byte(pub + "\n"))
+	}))
+	defer keyd.Close()
+	compose := strings.Repeat("cd", 32)
+	be := &attest.DstackBackend{Client: fakeDstackClient(t, compose)}
+	binding := e.template(e.cert.spki)
+	gateway := tlsServer(t, e.cert, attest.NewHandlerWithLunarKey(binding, be, keyd.URL))
+	// A pre-RC5 gateway ignores lunar_key=1 and returns valid legacy evidence.
+	plain := attest.NewHandler(binding, be)
+	legacy := tlsServer(t, e.cert, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.URL.RawQuery = "nonce=" + r.URL.Query().Get("nonce")
+		plain.ServeHTTP(w, r)
+	}))
+	mock := tlsServer(t, e.cert, attest.NewHandlerWithLunarKey(binding, &attest.MockBackend{Priv: e.priv}, keyd.URL))
+	verifier := fakeVerifier(t, true, compose, nil)
+	proof := []string{"--verifier-url", verifier, "--compose-hash", compose, "--os-image-hash", testOSImage}
+	for _, tc := range []struct {
+		name, url string
+		args      []string
+		exit      int
+		want      string
+	}{
+		{"verified", gateway.URL, proof, exitOK, pub + "\n"},
+		{"unverified", gateway.URL, nil, exitManual, ""},
+		{"unpinned", gateway.URL, proof[:4], exitManual, ""},
+		{"failed SPKI precheck", gateway.URL, append(proof, "--spki-pin", strings.Repeat("00", 32)), exitFail, ""},
+		{"invalid quote", gateway.URL, append(proof, "--verifier-url", fakeVerifier(t, false, compose, nil)), exitFail, ""},
+		{"legacy", legacy.URL, proof, exitFail, ""},
+		{"mock", mock.URL, []string{"--mock-pubkey", e.pubHex}, exitFail, ""},
+		{"bad URL", "not-a-url", proof, exitUsage, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			args := []string{"--print-lunar-key", "--url", tc.url, "--manifest", e.manifest, "--ca", e.ca}
+			var out, diag bytes.Buffer
+			code := run(t.Context(), append(args, tc.args...), &out, &diag)
+			if code != tc.exit || out.String() != tc.want || diag.Len() == 0 {
+				t.Fatalf("exit %d, stdout %q, stderr %s", code, out.String(), diag.String())
+			}
+		})
+	}
+}
+
 // No line of output may come from the endpoint.
 func expectNoForgery(t *testing.T, code int, out string) {
 	t.Helper()

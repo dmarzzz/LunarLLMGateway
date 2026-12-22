@@ -23,6 +23,7 @@ const (
 
 // Server is keyd's HTTP service.
 type Server struct {
+	boxes       *chatBoxes
 	cfg         *Config
 	store       *Store
 	log         eventLog
@@ -38,6 +39,7 @@ type Server struct {
 // go to logger.
 func NewServer(cfg *Config, store *Store, logger *slog.Logger) *Server {
 	s := &Server{
+		boxes:       newChatBoxes(),
 		cfg:         cfg,
 		store:       store,
 		log:         eventLog{logger},
@@ -66,6 +68,7 @@ func NewServer(cfg *Config, store *Store, logger *slog.Logger) *Server {
 // Handler returns keyd's routes.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/lunar-key", s.boxes.publicKey)
 	mux.HandleFunc("POST /v1/keys", s.mgmt("create", s.handleCreate))
 	mux.HandleFunc("GET /v1/keys", s.mgmt("list", s.handleList))
 	mux.HandleFunc("GET /v1/keys/{hash}", s.mgmt("get", s.handleGet))
@@ -75,6 +78,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/models", s.handleModels)
 	mux.HandleFunc("GET /chat/model-tickets", s.handleModelTickets)
 	mux.HandleFunc("GET /chat/pinned-models", s.handlePinnedModels)
+	mux.HandleFunc("GET /readyz", s.handleReady)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 	})

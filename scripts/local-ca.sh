@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # local-ca.sh [onion-name]: a local CA and one TLS leaf for the prototype's
-# https endpoints (DESIGN.md, TLS). Runs on orbital-one, state in run/ca/:
+# https endpoints. State in run/ca/:
 #   ca.key ca.crt     EC P-256 CA, self-signed, 10 years (made once, kept)
 #   leaf.key leaf.crt leaf for IP:127.0.0.1, DNS:localhost and DNS:<onion-name>
 #   leaf.san          the SAN list the current leaf was issued for

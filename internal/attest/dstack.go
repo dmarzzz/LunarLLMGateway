@@ -67,6 +67,32 @@ type dstackAttestResponse struct {
 	Attestation string `json:"attestation"`
 }
 
+// dstackQuoteResponse is the reply of POST /GetQuote, the API of dstack OS
+// 0.5.x. event_log is a string that holds a JSON array.
+type dstackQuoteResponse struct {
+	Quote    string `json:"quote"`
+	EventLog string `json:"event_log"`
+	VMConfig string `json:"vm_config"`
+}
+
+// dstackStatusError is a reply of the guest agent with a status outside 2xx.
+type dstackStatusError struct {
+	Method, Path string
+	Status       int
+	Body         string
+}
+
+func (e *dstackStatusError) Error() string {
+	return fmt.Sprintf("dstack: %s %s: HTTP %d: %s", e.Method, e.Path, e.Status, e.Body)
+}
+
+// noSuchEndpoint reports whether the guest agent does not know the path:
+// dstack OS 0.5.x answers 404 (or 405) for the /v1 API.
+func noSuchEndpoint(err error) bool {
+	var se *dstackStatusError
+	return errors.As(err, &se) && (se.Status == http.StatusNotFound || se.Status == http.StatusMethodNotAllowed)
+}
+
 type dstackInfo struct {
 	AppID       string          `json:"app_id"`
 	InstanceID  string          `json:"instance_id"`
@@ -86,16 +112,33 @@ func (d *DstackBackend) Attest(ctx context.Context, reportData [32]byte, ev *Evi
 	padded := Pad64(reportData)
 	rd64 := hex.EncodeToString(padded[:])
 
+	// dstack OS 0.6.0 and newer: one attestation blob. On 0.5.x the /v1 API
+	// does not exist, and the same evidence comes from /GetQuote as a quote,
+	// its event log and the VM config.
 	var att dstackAttestResponse
-	if err := d.call(ctx, http.MethodPost, "/v1/Attest", map[string]string{"report_data": rd64}, &att); err != nil {
+	var quote dstackQuoteResponse
+	infoPath := "/v1/Info"
+	err := d.call(ctx, http.MethodPost, "/v1/Attest", map[string]string{"report_data": rd64}, &att)
+	switch {
+	case noSuchEndpoint(err):
+		if err := d.call(ctx, http.MethodPost, "/GetQuote", map[string]string{"report_data": rd64}, &quote); err != nil {
+			return err
+		}
+		if quote.Quote == "" {
+			return errors.New("dstack: /GetQuote returned an empty quote")
+		}
+		if !json.Valid([]byte(quote.EventLog)) {
+			return errors.New("dstack: /GetQuote returned an event log that is not JSON")
+		}
+		infoPath = "/Info"
+	case err != nil:
 		return err
-	}
-	if att.Attestation == "" {
+	case att.Attestation == "":
 		return errors.New("dstack: /v1/Attest returned an empty attestation")
 	}
 
 	var info dstackInfo
-	if err := d.call(ctx, http.MethodGet, "/v1/Info", nil, &info); err != nil {
+	if err := d.call(ctx, http.MethodGet, infoPath, nil, &info); err != nil {
 		return err
 	}
 	tcb, err := parseTCBInfo(info.TCBInfo)
@@ -104,12 +147,19 @@ func (d *DstackBackend) Attest(ctx context.Context, reportData [32]byte, ev *Evi
 	}
 	out := &DstackEvidence{
 		Attestation:  att.Attestation,
+		Quote:        quote.Quote,
+		VMConfig:     quote.VMConfig,
 		ComposeHash:  firstNonEmpty(info.ComposeHash, tcb.ComposeHash),
 		AppCompose:   firstNonEmpty(info.AppCompose, tcb.AppCompose),
 		AppID:        info.AppID,
 		InstanceID:   info.InstanceID,
 		EventLog:     tcb.EventLog,
 		ReportData64: rd64,
+	}
+	if quote.Quote != "" {
+		// The verifier replays this log against the quote, so it must be the
+		// one that came with it.
+		out.EventLog = json.RawMessage(quote.EventLog)
 	}
 	if d.AppComposePath != "" {
 		data, err := os.ReadFile(d.AppComposePath)
@@ -173,7 +223,7 @@ func (d *DstackBackend) call(ctx context.Context, method, path string, body any,
 		return fmt.Errorf("dstack: %s %s: %w", method, path, err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return fmt.Errorf("dstack: %s %s: HTTP %d: %s", method, path, resp.StatusCode, truncate(string(data), 200))
+		return &dstackStatusError{Method: method, Path: path, Status: resp.StatusCode, Body: truncate(string(data), 200)}
 	}
 	if err := json.Unmarshal(data, out); err != nil {
 		return fmt.Errorf("dstack: %s %s: decode: %w", method, path, err)

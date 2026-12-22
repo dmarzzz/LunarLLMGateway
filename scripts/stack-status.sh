@@ -1,10 +1,6 @@
 #!/usr/bin/env bash
-# stack-status.sh: one line per operator stack component (anvil, indexer,
-# signer, challenger, keyd, serverd, attest) and per public edge origin, with
-# its pid from run/pids. Edge probes go over https with run/ca/ca.crt. The
-# challenger's /health (alarms) and serverd's status field (ok or degraded)
-# are informational; readiness is challenger /livez and serverd HTTP 200.
-# Exits 1 when any component is unhealthy. Reads only; never signals anything.
+# Read-only probes of the local stack, upstream model list and TLS routes.
+# Exits 1 for a missing model, degraded serverd or challenger alarm.
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -22,6 +18,7 @@ trap 'rm -f "$TMP"' EXIT
 fetch() {
   local url=$1
   shift
+  : > "$TMP"
   curl -sS -m 5 -o "$TMP" -w '%{http_code}' "$@" "$url" 2>/dev/null || true
 }
 
@@ -76,10 +73,11 @@ sender=$(jq -r '.sender // empty' "$TMP" 2>/dev/null | tr 'A-F' 'a-f' || true)
 [ "$code" = 200 ] && [ -n "$want" ] && [ "$sender" = "$want" ] && rc=0 || rc=1
 line "$rc" signer "/health $code sender ${sender:-?} ($(pid_note signer))"
 
-# challenger: /livez is readiness, /health carries alarms (informational).
+# challenger
 code=$(fetch "http://127.0.0.1:$CHALLENGER_STATUS_PORT/livez")
 [ "$code" = 200 ] && rc=0 || rc=1
 hcode=$(fetch "http://127.0.0.1:$CHALLENGER_STATUS_PORT/health")
+[ "$hcode" = 200 ] && jq -e '.status == "ok" and .alarms == []' "$TMP" >/dev/null 2>&1 || rc=1
 alarms=$(jq -c '.alarms // .status // empty' "$TMP" 2>/dev/null | head -c 200 || true)
 line "$rc" challenger "/livez $code, /health $hcode ${alarms} ($(pid_note challenger))"
 
@@ -88,9 +86,13 @@ code=$(fetch "http://127.0.0.1:$KEYD_PORT/healthz")
 [ "$code" = 200 ] && rc=0 || rc=1
 line "$rc" keyd "/healthz $code ($(pid_note keyd))"
 
-# serverd: HTTP 200 is healthy; status ok or degraded is printed.
-code=$(fetch "http://127.0.0.1:$SERVERD_PORT/health")
+code=$(fetch "http://127.0.0.1:$KEYD_PORT/readyz")
 [ "$code" = 200 ] && rc=0 || rc=1
+line "$rc" upstream "/readyz $code (enabled models in upstream catalog)"
+
+# serverd can return 200 with a stale vault root.
+code=$(fetch "http://127.0.0.1:$SERVERD_PORT/health")
+[ "$code" = 200 ] && jq -e '.status == "ok"' "$TMP" >/dev/null 2>&1 && rc=0 || rc=1
 line "$rc" serverd "/health $code status $(jq -r '.status // "?"' "$TMP" 2>/dev/null || echo '?') ($(pid_note serverd))"
 
 # attest
@@ -111,7 +113,6 @@ edge_get edge:server/health "https://127.0.0.1:$SERVERD_TLS_PORT/health"
 edge_get edge:indexer/health "https://127.0.0.1:$INDEXER_TLS_PORT/health"
 edge_get edge:keyd/v1/models "https://127.0.0.1:$KEYD_TLS_PORT/v1/models"
 edge_get edge:keyd/healthz "https://127.0.0.1:$KEYD_TLS_PORT/healthz"
-edge_get edge:verifier/health "https://127.0.0.1:$VERIFIER_TLS_PORT/health"
 if rpc_chain "https://127.0.0.1:$RPC_TLS_PORT" --cacert "$CA"; then
   line 0 edge:rpc "https://127.0.0.1:$RPC_TLS_PORT eth_chainId $CHAIN_ID ($edge_pid)"
 else
@@ -124,7 +125,7 @@ code=$(fetch "https://127.0.0.1:$RPC_TLS_PORT" --cacert "$CA" -H 'content-type: 
 line "$rc" edge:rpc-admin "https://127.0.0.1:$RPC_TLS_PORT refuses anvil_nodeInfo ($edge_pid)"
 
 if [ "$bad" = 0 ]; then
-  echo "[stack-status] all components healthy"
+  echo "[stack-status] service and model catalog checks passed (no inference performed)"
 else
   echo "[stack-status] some components are unhealthy" >&2
 fi

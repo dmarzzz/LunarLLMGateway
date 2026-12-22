@@ -47,7 +47,7 @@
   "privacy_mode": {
     "ephemeral_key_source": "direct",
     "issuer_url": "https://127.0.0.1:__KEYD_TLS_PORT__",
-    "verifier_url": "https://127.0.0.1:__VERIFIER_TLS_PORT__",
+    "verifier_url": "https://127.0.0.1:__SERVERD_TLS_PORT__",
     "openrouter_inference_base": "https://127.0.0.1:__KEYD_TLS_PORT__/v1",
     "lease_ttl_seconds": 300
   },
@@ -56,7 +56,7 @@
   "models": [],
   "limitations": [
     "Placeholder: scripts/chain-up.sh fills this base from the finalized deployment.",
-    "Local prototype network: anvil chain 31337 on orbital-one, reachable only through the operator's local endpoints; test money only.",
+    "Local prototype network: anvil chain 31337, reachable only through the operator's local endpoints; test money only.",
     "The vault uses the single-party dev proving setup, which may have an undestroyed trapdoor.",
     "Inference keys are issued directly by the operator's keyd (ephemeral_key_source direct), not by an OA org.",
     "The ETH/USD price comes from a fixed mock feed on the local chain.",

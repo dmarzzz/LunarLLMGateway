@@ -75,6 +75,7 @@ type Result struct {
 	Status      string
 	Verified    bool
 	Mock        bool
+	LunarPubkey string // only populated for VERIFIED dstack evidence with a bound receiver key
 	Checks      []Check
 	Notes       []string // facts worth showing that no check gates on
 	ManualSteps []string
@@ -122,6 +123,12 @@ func Verify(ctx context.Context, ev *Evidence, opts VerifyOptions) (Result, erro
 	res.add("manifest", opts.ManifestSHA256 != "" && eq(ev.Binding.ManifestSHA256, opts.ManifestSHA256),
 		"evidence manifest_sha256 %s, local manifest %s", short(ev.Binding.ManifestSHA256), short(opts.ManifestSHA256))
 
+	if ev.LunarPubkey != "" || ev.Binding.LunarPubkeySHA256 != "" {
+		digest, err := lunarPubkeySHA256(ev.LunarPubkey)
+		res.add("lunar-key", err == nil && eq(digest, ev.Binding.LunarPubkeySHA256),
+			"SHA-256 of the raw X25519 public key must match lunar_pubkey_sha256")
+	}
+
 	if opts.OnionPubkeySHA256 != "" {
 		hostOK, host := true, "not a .onion address"
 		if opts.OnionHostPubkeySHA256 != "" {
@@ -164,6 +171,9 @@ func Verify(ctx context.Context, ev *Evidence, opts VerifyOptions) (Result, erro
 		}
 		res.ManualSteps = append(res.ManualSteps,
 			"The evidence did not come from a .onion address, so any host could have relayed it: rerun against the gateway's own .onion address.")
+	}
+	if res.Verified && res.Status == StatusVerified {
+		res.LunarPubkey = ev.LunarPubkey
 	}
 	return res, nil
 }
@@ -261,13 +271,20 @@ func verifyDstack(ctx context.Context, res *Result, ev *Evidence, opts VerifyOpt
 	padded := Pad64(rd)
 	want64 := hex.EncodeToString(padded[:])
 	d := ev.Dstack
-	if d == nil || d.Attestation == "" {
+	if d == nil || (d.Attestation == "" && d.Quote == "") {
 		res.add("dstack-attestation", false, "evidence has no dstack attestation")
 		return
 	}
-	if _, err := hex.DecodeString(d.Attestation); err != nil {
+	if d.Attestation != "" && d.Quote != "" {
+		res.add("dstack-attestation", false, "evidence has both an attestation and a quote")
+		return
+	}
+	if _, err := hex.DecodeString(d.Attestation + d.Quote); err != nil {
 		res.add("dstack-attestation", false, "attestation is not hex: %v", err)
 		return
+	}
+	if d.Quote != "" {
+		res.Notes = append(res.Notes, "evidence is a quote with its event log (dstack OS 0.5.x), not a /v1 attestation")
 	}
 	res.add("dstack-report-data-64", eq(d.ReportData64, want64), "report_data sent to dstack %s, expected %s", short(d.ReportData64), short(want64))
 	if d.ComposeHash != "" && !IsComposeHash(d.ComposeHash) {
@@ -304,7 +321,7 @@ func verifyDstack(ctx context.Context, res *Result, ev *Evidence, opts VerifyOpt
 		return
 	}
 
-	vr, err := callVerifier(ctx, opts, d.Attestation)
+	vr, err := callVerifier(ctx, opts, d)
 	if err != nil {
 		res.add("dstack-verifier", false, "%v", err)
 		return
@@ -349,8 +366,15 @@ func verifyDstack(ctx context.Context, res *Result, ev *Evidence, opts VerifyOpt
 	res.Status = StatusVerified
 }
 
-func callVerifier(ctx context.Context, opts VerifyOptions, attestation string) (*verifierResponse, error) {
-	body, err := json.Marshal(map[string]string{"attestation": attestation})
+// callVerifier sends the evidence in the one of dstack-verifier's two request
+// forms that fits it: an attestation, or a quote with its event log and VM
+// config (dstack OS 0.5.x).
+func callVerifier(ctx context.Context, opts VerifyOptions, d *DstackEvidence) (*verifierResponse, error) {
+	request := map[string]string{"attestation": d.Attestation}
+	if d.Attestation == "" {
+		request = map[string]string{"quote": d.Quote, "event_log": string(d.EventLog), "vm_config": d.VMConfig}
+	}
+	body, err := json.Marshal(request)
 	if err != nil {
 		return nil, err
 	}
@@ -396,15 +420,20 @@ func ManualSteps(ev *Evidence, want64 string) []string {
 			compose, castArg = d.ComposeHash, d.ComposeHash
 		}
 	}
+	save, request := "Save the evidence's dstack.attestation hex.", `{"attestation":"<hex>"}`
+	if d != nil && d.Attestation == "" && d.Quote != "" {
+		save = "Save the evidence's dstack.quote hex, dstack.event_log (as one JSON string) and dstack.vm_config."
+		request = `{"quote":"<hex>","event_log":"<event log>","vm_config":"<vm config>"}`
+	}
 	return []string{
 		"compose_hash: " + compose + " (claimed by the endpoint, not verified)",
 		"expected report_data (64 bytes, zero-padded): " + want64,
-		"1. Save the evidence's dstack.attestation hex. Check it with a dstack-verifier " +
+		"1. " + save + " Check it with a dstack-verifier " +
 			"(github.com/Dstack-TEE/dstack, dstack/verifier): " +
-			`curl -s -H 'Content-Type: application/json' -d '{"attestation":"<hex>"}' http://localhost:8080/verify | jq ` +
+			`curl -s -H 'Content-Type: application/json' -d '` + request + `' http://localhost:8080/verify | jq ` +
 			"and require is_valid=true and details.report_data == the expected report_data above, " +
 			"or rerun lunar-verify with --verifier-url, --compose-hash and --os-image-hash, which also makes the checks of steps 3 and 4.",
-		"2. Or extract the TDX quote (attestation MessagePack field platform.data.quote) and check it with Phala's API: " +
+		"2. Or take the TDX quote (dstack.quote, or the attestation's MessagePack field platform.data.quote) and check it with Phala's API: " +
 			`curl -s -X POST https://cloud-api.phala.com/api/v1/attestations/verify -H 'Content-Type: application/json' -d '{"hex":"<quote hex>"}' ` +
 			"(require quote.verified=true), or offline with dcap-qvl (github.com/Phala-Network/dcap-qvl, `dcap-qvl verify <quote file>`). " +
 			"The quote's report_data must equal the expected report_data above. This checks the quote only, not the OS image.",
