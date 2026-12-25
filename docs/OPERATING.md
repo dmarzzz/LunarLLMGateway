@@ -94,6 +94,22 @@ start and stop scripts while the units run.** Apply changes with
 `systemctl --user restart lunargw-stack.service lunargw-onion.service`.
 Restarting Tor can leave clients with stale entry points for several minutes.
 
+anvil rewrites `run/chain/anvil-state.json` in place, so a power cut during a
+write can leave it empty. The stack unit keeps the last copy that parsed
+beside it, `anvil-state.json.good`, at most a minute old. The next start puts
+it back and says so in the journal; the blocks after the copy are lost.
+Without a copy the unit restarts every 15 seconds and never comes up. After an
+unclean shutdown, check:
+
+```sh
+systemctl --user show lunargw-stack.service -p ActiveState -p NRestarts
+journalctl --user -u lunargw-stack.service -n 5 --no-pager
+```
+
+`cannot restart without .../anvil-state.json` means that the chain is gone,
+and with it every balance. Copy `run/deploy` aside if you want the old
+manifest, then [reset](#reset).
+
 ## Stop
 
 For systemd, use
