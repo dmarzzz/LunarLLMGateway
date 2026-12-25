@@ -7,7 +7,7 @@ trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$tmp"/{scripts,deploy/local,run/{bin,chain,deploy,secrets,zkapi,ca}}
 cp scripts/ob "$tmp/scripts/"
 cp scripts/{chain-up,stack-up}.sh "$tmp/scripts/"
-cp deploy/local/{stack.lib.sh,stack.env,chain.env} "$tmp/deploy/local/"
+cp deploy/local/{stack.lib.sh,stack.env,chain.env,chain-state.lib.sh} "$tmp/deploy/local/"
 cd "$tmp"
 export PATH="$PWD/run/bin:$PATH"
 
@@ -73,6 +73,39 @@ mv run/zkapi/server.db run/saved-db
 if bash scripts/stack-up.sh > log 2>&1 || ! grep -q 'go build' log; then cat log >&2; exit 1; fi
 [ -s run/zkapi/deployment.sha ]
 mv run/saved-db run/zkapi/server.db
+
+# A power cut can leave anvil's state file empty. The kept copy comes back, the
+# empty file is set aside, and a state file that parses is never replaced.
+(
+  ROOT=$PWD
+  source deploy/local/chain-state.lib.sh
+  s=run/chain/anvil-state.json
+  cp "$s" saved-state
+  echo '{"block":{"number":"0x2"}}' > "$s"
+  chain_state_keep "$s"
+  cmp -s "$s" "$s.good" || exit 1
+  printf '{"block":{"numb' > "$s" # cut short: the copy must not follow it
+  chain_state_keep "$s"
+  grep -q '"0x2"' "$s.good" && [ ! -e "$s.good.tmp" ] || exit 1
+  echo '{"block":{"number":"0x3"}}' > "$s"
+  if chain_state_restore "$s"; then exit 1; fi
+  grep -q '"0x3"' "$s" || exit 1
+  mv saved-state "$s"
+)
+: > run/chain/anvil-state.json
+rm run/anvil.pid
+if bash scripts/chain-up.sh > log 2>&1 || ! grep -q 'restored the last complete copy' log; then cat log >&2; exit 1; fi
+grep -q '"0x2"' run/chain/anvil-state.json && [ -e run/chain/anvil-state.json.broken ] \
+  && [ ! -s run/chain/anvil-state.json.broken ] || exit 1
+rm run/chain/anvil-state.json.good run/chain/anvil-state.json.broken
+: > run/chain/anvil-state.json
+refuses_empty=0
+bash scripts/chain-up.sh > log 2>&1 || refuses_empty=1
+[ "$refuses_empty" = 1 ] && grep -q 'cannot restart without' log || { cat log >&2; exit 1; }
+echo original > run/chain/anvil-state.json
+echo $$ > run/anvil.pid
+echo 'PASS: an empty chain state file is replaced by the kept copy, and only then'
+
 rm run/deploy/lunar.json
 refuses chain 'missing'
 # Stop before a fresh install. Only an explicit reset may reach this point.
