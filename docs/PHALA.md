@@ -240,6 +240,16 @@ Attach your Compose file after the machine is ready.
 - On-demand is enough for a test. A commitment is paid upfront for the full term.
 - Prefer dstack OS 0.6 or newer when offered. Record the exact image hash.
 - Check the auto-renew setting and budget for provisioning time.
+- **Put the whole rental in the balance before ordering.** The first 24 hours
+  are charged at the order, every later hour from the balance. At the $5.50 an
+  hour of December 2026 that is $132 a day: $264 for two days, $396 for three.
+- **At a balance of zero Phala suspends the workspace and destroys the GPU
+  machine.** A CPU CVM is stopped and its disk kept for 30 days. A GPU rental is
+  released within two minutes: its disk, the keys made on it and its app id are
+  gone, and a later top-up does not bring them back. See
+  [When the balance runs out](#when-the-balance-runs-out).
+- An order cannot be placed from the CLI. `phala deploy -t h200.small` answers
+  `No teepod found matching all requirements` and points to the dashboard.
 
 ### Attach the stack
 
@@ -605,6 +615,41 @@ cast balance --ether SIGNER_ADDRESS --rpc-url https://ethereum-sepolia-rpc.publi
 phala cvms get "$CVM"
 ```
 
+### When the balance runs out
+
+Phala sends two mails to the account's address, about a minute apart:
+`Workspace suspended` and `GPU Instance Destroyed`. We got no earlier warning,
+so make sure somebody reads that mailbox, and watch the balance yourself.
+
+The key that `phala login` stores cannot read the balance. It can read whether
+the workspace is suspended, which is enough for an alarm after the fact:
+
+```sh
+phala api /workspaces | jq -r '.data[0] | .billing_status, .suspended_at'
+```
+
+For a warning before the fact, the balance call asks for an API key with the
+`usage:read` scope. Not tested here: our key has no such scope and is refused
+with `ERR-06-016`.
+
+```sh
+phala --api-token "$USAGE_KEY" api /billing/balance
+```
+
+After a destroyed rental nothing of the machine is left to resume:
+
+- The endpoint, the CA, the onion addresses and the app id are gone. A new order
+  gets new ones, so the manifest and every published hash and URL change.
+- The settlement database is gone with the disk. Do not point a new machine at
+  the old vault: it would accept notes that the old machine had already seen.
+  Use a new vault, as for any [new CVM](#upgrade).
+- Users can no longer withdraw through the server. Whether a deposit can leave
+  the old vault without one is not tested here.
+- The challenge signer's key is in your env file, not on the machine. Move its
+  ETH to the signer of the new vault.
+- Mark the old endpoint and deposit address as dead wherever you published
+  them, so that nobody deposits into a vault without a server.
+
 ### Upgrade
 
 Use [Release](#1-release) to prepare the new images. Keep the same secrets,
@@ -725,6 +770,8 @@ URLs. For the text of a container's log, see
 | chat fails, everything else works | `vllm` is still loading, or this is a CPU rehearsal |
 | `[clientd.sh] error: this system refuses private mounts` | Ubuntu 24.04 or a container without user namespaces; see [Use it](#trust-the-cvms-ca-and-no-other). Do not go back to the bare binary |
 | lunar-verify fails on `compose-hash-pin` | the CVM runs another release than the one you pinned |
+| every URL resets the connection, and `phala cvms get` gives 404 | the balance ran out and Phala destroyed the rental: [When the balance runs out](#when-the-balance-runs-out) |
+| `phala deploy -t h200.small` gives `No teepod found` | GPU machines are ordered in the dashboard, then attached with `--cvm-id` |
 
 ## What was tested
 

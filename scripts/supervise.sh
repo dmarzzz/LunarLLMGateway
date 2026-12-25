@@ -19,6 +19,8 @@ umask 077
 
 # shellcheck source=onion-up.sh
 source "$(dirname "$0")/onion-up.sh" # layout and helpers only
+# shellcheck source=../deploy/local/chain-state.lib.sh
+source "$ROOT/deploy/local/chain-state.lib.sh"
 
 role=${1:-}
 case "$role" in
@@ -134,9 +136,16 @@ flock -u 9
 notify --ready --status="running"
 log "running"
 
+kept=$SECONDS
 while :; do
   sleep 3
   flock -n 9 || continue
+  # anvil's state file does not survive a power cut during a write; keep the
+  # last copy that parsed (deploy/local/chain-state.lib.sh).
+  if [ "$role" = stack ] && [ $((SECONDS - kept)) -ge "$CHAIN_STATE_KEEP_SECONDS" ]; then
+    chain_state_keep "$RUN/chain/anvil-state.json"
+    kept=$SECONDS
+  fi
   gone=$(missing | tr '\n' ' ')
   if [ -n "${gone// /}" ]; then
     log "not running: $gone; repairing"

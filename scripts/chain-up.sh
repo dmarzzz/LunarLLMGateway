@@ -47,6 +47,8 @@ fi
 # shellcheck source=../deploy/local/chain.env
 source "$ROOT/deploy/local/chain.env"
 RPC=http://127.0.0.1:$ANVIL_PORT
+# shellcheck source=../deploy/local/chain-state.lib.sh
+source "$ROOT/deploy/local/chain-state.lib.sh"
 
 log() { echo "[chain-up] $*"; }
 die() { echo "[chain-up] error: $*" >&2; exit 1; }
@@ -119,7 +121,8 @@ if [ "$fresh" = 1 ]; then
   fi
   bash "$ROOT/scripts/stack-down.sh"
   bash "$ROOT/scripts/chain-down.sh"
-  rm -f "$STATE" "$SECRETS/zkapi.env" "$SECRETS/operator.env" "$DEMO_OUT" "$DEMO_OUT.pending"
+  rm -f "$STATE" "$STATE.good" "$STATE.good.tmp" "$STATE.broken" \
+    "$SECRETS/zkapi.env" "$SECRETS/operator.env" "$DEMO_OUT" "$DEMO_OUT.pending"
   rm -f "$ZK"/{deployment.sha,challenger.sender,server.db,server.db-*,indexer.cursor*,challenges.json*}
   rm -rf "${DEPLOY:?}"/* "$FOUNDRY/broadcast" "$FOUNDRY/mock" "$FOUNDRY/cache"
 elif [ -e "$PIDFILE" ] || [ -e "$STATE" ] || [ -e "$SECRETS/zkapi.env" ] || [ -e "$SECRETS/operator.env" ] \
@@ -128,6 +131,9 @@ elif [ -e "$PIDFILE" ] || [ -e "$STATE" ] || [ -e "$SECRETS/zkapi.env" ] || [ -e
     [ -s "$f" ] || die "existing deployment is missing $f; restore it or explicitly reset with --fresh"
   done
   if ! anvil_alive; then
+    if chain_state_restore "$STATE"; then
+      log "warning: $STATE was empty or cut short (power loss?); restored the last complete copy, blocks after it are lost"
+    fi
     [ -s "$STATE" ] || die "cannot restart without $STATE; restore it or explicitly reset with --fresh"
     start_anvil
   fi
